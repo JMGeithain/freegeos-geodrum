@@ -1,0 +1,80 @@
+GeoDrum Hilfe - Vorschlag fuer die FreeGEOS-Hilfe
+==================================================
+
+Die App ruft die Hilfe-Datei "GeoDrum Hilfe" mit den
+Kontexten TOC, Schlagzeug, Pads und Sequencer auf
+(F1 = Hilfe zur gerade sichtbaren Ansicht).
+Vorschlag fuer die Seiten:
+
+----------------------------------------------------------------
+Seite: TOC  (GeoDrum - Uebersicht)
+----------------------------------------------------------------
+GeoDrum ist ein Drumcomputer mit drei Ansichten:
+
+  Schlagzeug  ein gezeichnetes Drumset zum Anklicken
+  Pads        acht digitale Anschlag-Pads
+  Sequencer   16-Schritt-Muster wie bei einem
+              Drumcomputer
+
+Ein laufendes Muster laeuft in allen Ansichten weiter,
+damit Sie mit Maus oder Tastatur dazu spielen koennen.
+
+Start/Stopp, Tempo (60-200 BPM), Rhythmus und Loeschen
+stehen in der Bedienleiste. Fertige Rhythmen: Rock, Pop,
+Funk, Techno, Disco und Ballade.
+
+Tasten: Q Crash, W Ride, E Tom hoch, R Tom tief,
+A Hi-Hat, S Standtom, D Snare, F Bass Drum.
+Leertaste Start/Stopp, 1/2/3 Ansicht, + / - Tempo,
+L Muster loeschen, ESC Sequencer stoppen, F11 Vollbild.
+
+----------------------------------------------------------------
+Seite: Schlagzeug
+----------------------------------------------------------------
+Klicken Sie die Instrumente des Drumsets mit der Maus an:
+Bass Drum, Snare, Hi-Hat, Crash, Ride, zwei Haenge-Toms
+und Standtom. Ziehen mit gedrueckter Maustaste spielt
+mehrere Instrumente nacheinander. Jedes Instrument ist
+beschriftet, in Klammern steht seine Taste
+(Q W E R / A S D F).
+
+Startet der Sequencer (Leertaste), laeuft das Muster
+hier weiter; die Punkte oben zeigen den laufenden
+Schritt. So koennen Sie zum Muster dazu spielen.
+
+----------------------------------------------------------------
+Seite: Pads
+----------------------------------------------------------------
+Acht Anschlag-Pads fuer dieselben Instrumente, oben die
+Becken und Toms, unten Hi-Hat, Standtom, Snare und
+Bass Drum. Auf jedem Pad stehen Name und Taste.
+
+Weiter unten auf einem Pad anzuschlagen klingt
+kraeftiger als weiter oben. Ziehen mit gedrueckter
+Maustaste spielt mehrere Pads nacheinander.
+
+Auch hier laeuft ein gestartetes Muster weiter.
+
+----------------------------------------------------------------
+Seite: Sequencer
+----------------------------------------------------------------
+Jede Zeile ist eine Spur, jede Spalte einer von
+16 Schritten (Sechzehntel). Oben stehen die acht
+Schlagzeug-Instrumente, darunter vier Synthesizer-
+Spuren: Synth-Bass, Synth-Pluck, Arpeggio und
+Synth-Pad. Sie spielen Melodien zur Akkordfolge
+d-Moll, B-Dur, F-Dur, C-Dur; einfach Schritte
+einschalten und mit den Drums kombinieren. Klicken
+schaltet einen Schritt an oder aus, Ziehen malt mit
+dem ersten Wert. Die laufende Spalte ist
+hervorgehoben.
+
+In der Bedienleiste: Start/Stopp, Tempo 60-200 BPM,
+Rhythmus (Rock, Pop, Funk, Techno, Disco, Ballade)
+und Loeschen. Eigene Aenderungen heissen
+"Eigenes Muster" und bleiben beim naechsten Start
+erhalten.
+
+Im Menue Klang stellen Sie Lautstaerke und Ausgabe ein:
+Soundkarte (echte Klaenge, mehrere Stimmen gleichzeitig)
+oder FM-Synthesizer/PC-Lautsprecher.
