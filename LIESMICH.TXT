@@ -1,0 +1,115 @@
+GeoDrum 1.1 fuer FreeGEOS
+=========================
+
+Drumcomputer mit drei Ansichten: gezeichnetes Schlagzeug zum
+Anklicken, digitale Pads und ein 16-Schritt-Sequencer mit
+fertigen Rhythmen und vier Synthesizer-Spuren. Startet in
+einem kleinen Fenster und ist bis bildschirmfuellend
+skalierbar (F11 = Vollbild).
+
+Neu in 1.1: kein Holpern mehr (die ruhende Szene steht im
+Bild-Cache, nur kleine Ausschnitte werden neu gezeichnet),
+Beschriftungen in den Systemschriften Berkeley, Bison,
+Esquire und University, und im Sequencer zusaetzlich
+Synth-Bass, Synth-Pluck, Arpeggio und Synth-Pad mit
+Melodien, die sich mit den Drums kombinieren lassen.
+
+
+Installation
+------------
+
+  fertig\geodrum.geo     normale Fassung, 91.768 Byte
+  fertig\geodrumec.geo   Fehlerpruef-Fassung (EC), 100.000 Byte
+
+Nur eine der beiden Dateien in den Ordner WORLD der
+FreeGEOS-Installation kopieren und im GeoManager "GeoDrum"
+oeffnen.
+
+Zeigt der GeoManager ein altes oder allgemeines Symbol:
+Ordner aktualisieren bzw. GeoManager neu starten. Das Symbol
+wird beim ersten Start automatisch eingetragen (Token GDRM).
+Nur wenn ein falsches Symbol bleibt, die lokale
+Token-Datenbank zuruecksetzen; die gemeinsame
+(Shared-)Datenbank nicht loeschen.
+
+
+Bedienung in Kuerze
+-------------------
+
+  Schlagzeug  Instrumente mit der Maus anklicken, auch
+              ziehend darueber gleiten.
+  Pads        acht Pads; weiter unten anschlagen =
+              kraeftiger.
+  Sequencer   16 Schritte je Spur an-/ausschalten,
+              Ziehen malt. Laufender Schritt ist markiert.
+              Oben acht Schlagzeug-Zeilen, darunter vier
+              Synth-Zeilen (Synth-Bass, Synth-Pluck,
+              Arpeggio, Synth-Pad) mit Melodien - einfach
+              Schritte einschalten und kombinieren.
+
+Das Muster laeuft in Schlagzeug- und Pad-Ansicht weiter,
+damit man mit der Maus dazu spielen kann.
+
+  Start/Stopp, Tempo 60-200 BPM, Rhythmus und Loeschen
+  stehen in der Bedienleiste unter der Zeichenflaeche.
+  Rhythmen: Rock, Pop, Funk, Techno, Disco, Ballade,
+  alle mit passenden Synth-Schritten. Eigene
+  Aenderungen heissen "Eigenes Muster". Ein eigenes
+  Muster aus 1.0 bleibt erhalten, die Synth-Zeilen
+  sind dann einfach leer.
+
+Tasten:
+  Q Crash   W Ride    E Tom hoch   R Tom tief
+  A Hi-Hat  S Standtom D Snare     F Bass Drum
+  Leertaste/Eingabe Start/Stopp, 1/2/3 Ansicht,
+  + / - und Pfeile Tempo, Bild auf/ab Tempo +-10,
+  L Muster loeschen, ESC Sequencer stoppen,
+  F1 Hilfe, F11 Vollbild.
+
+Menue Ansicht: Ansicht, Vollbild, 16 Farben/Echtfarben.
+Menue Klang: Lautstaerke und Ausgabe (Soundkarte mit
+echten Klaengen oder FM-Synthesizer/PC-Lautsprecher).
+Auf dem reinen PC-Lautsprecher ist evtl. nur eine Stimme
+moeglich; Klaenge kommen dann nacheinander.
+
+
+Testvorschlag
+-------------
+
+1. GeoDrum oeffnen: startet klein in der Schlagzeug-Ansicht.
+2. Alle acht Instrumente anklicken (Bass Drum, Snare,
+   Hi-Hat, Crash, Ride, beide Toms, Standtom) - jedes
+   klingt anders und leuchtet auf.
+3. Fenster maximieren bzw. F11: Set fuellt den Bildschirm.
+4. Start druecken (Rock, 120 BPM), in Schlagzeug- und
+   Pad-Ansicht dazu klicken und Tasten Q W E R / A S D F
+   spielen.
+5. Im Sequencer Schritte aendern ("Eigenes Muster"),
+   auch in den vier Synth-Zeilen unten, Tempo auf 200
+   stellen und dazu spielen: laeuft es jetzt fluessig?
+   Anderen Rhythmus laden (z. B. Techno oder Ballade),
+   Loeschen-Knopf ausprobieren.
+6. Menue Datei > Info ueber GeoDrum, mit ESC schliessen.
+7. GeoDrum schliessen und wieder oeffnen: Ansicht, Tempo,
+   Rhythmus und Muster sind noch da.
+8. Im GeoManager Listenansicht einschalten: GeoDrum hat
+   ein eigenes Mini-Symbol.
+
+
+Geprueft
+--------
+
+Host-Test: 4758 Pruefungen, 0 Fehler. Echter Lauf in
+FreeGEOS unter Basebox mit beiden Fassungen: klein und
+maximiert, Maus und Tastatur, Techno mit Synth-Spuren
+bei 200 BPM plus Live-Spiel, eigenes Muster mit Synth-
+Schritten, Migration eines 1.0-Musters, Farben, FM-
+Ausgabe, Info 1.1/ESC, Schliessen/Wieder-oeffnen.
+Tonaufnahme ausgewertet: gesunder Pegel, kein Clipping.
+
+Auf echter Hardware noch zu bestaetigen: laeuft es jetzt
+fluessig (Anlass fuer 1.1), Klang und Latenz der
+Soundkarte, Farben/Symbol auf dem Zielsystem,
+Spielgefuehl.
+
+2026 (c) Johannes Moeller, Syhra - Apache-Lizenz 2.0
