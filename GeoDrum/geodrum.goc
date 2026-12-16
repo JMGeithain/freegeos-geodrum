@@ -1,0 +1,3225 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   GeoDrum 1.1 fuer FreeGEOS
+ *  DATEI:     geodrum.goc
+ *
+ *  Drumcomputer mit drei Ansichten (Reiter oben im Fenster):
+ *    Schlagzeug - gezeichnetes Drumset wie bei GarageBand:
+ *                 Bass Drum, Snare, Hi-Hat, Crash, Ride, zwei
+ *                 Haenge-Toms und Standtom, jedes Instrument
+ *                 mit der Maus anklickbar (auch ziehend) und
+ *                 per Tastatur spielbar, mit Anschlag-Leuchten
+ *    Pads       - acht digitale Anschlag-Pads (MPC-Stil) fuer
+ *                 dieselben Instrumente, Maus und Tastatur,
+ *                 Anschlagstaerke aus der Trefferhoehe
+ *    Sequencer  - 16-Schritt-Muster fuer alle Instrumente
+ *                 und vier Synthesizer-Spuren (Synth-Bass,
+ *                 Synth-Pluck, Arpeggio, Synth-Pad mit
+ *                 Melodien), Schritte per Maus an/aus
+ *                 (Ziehen malt), fertige Rhythmen, Tempo,
+ *                 Loeschen
+ *
+ *  Das Muster laeuft in allen Ansichten weiter, man kann also
+ *  im Schlagzeug- oder Pad-Bild mit der Maus dazu spielen.
+ *  Das Fenster startet klein und laesst sich frei bis
+ *  bildschirmfuellend vergroessern; alle Ansichten rechnen
+ *  ihre Masse proportional aus der Fensterflaeche (glogic.goh).
+ *
+ *  Klang: acht synthetisierte Schlagzeug- und vier
+ *  Synthesizer-Klaenge als 8-Bit-PCM (gsound.goh, erzeugt
+ *  von tools/gen_data.py). Ein eigener Mischer im Prozess-
+ *  Thread spielt bis zu sechzehn Klaenge gleichzeitig
+ *  (Muster plus Live-Spiel), weil die Soundkarte Klaenge
+ *  sonst nur nacheinander abspielen wuerde; die Synth-
+ *  Klaenge bringt er per Abspielgeschwindigkeit auf die
+ *  Melodietonne des Schritts. Ohne Soundkarte spielen die
+ *  General-MIDI-Patches des FM-Synthesizers bzw. der
+ *  PC-Lautsprecher (Schlagzeug und Synthesizer).
+ *
+ *  Zeichnen (Version 1.1, gegen das Holpern aus 1.0): Die
+ *  ruhende Szene steht einmal in einer HugeBitmap (Cache,
+ *  wie beim Metronom 1.1) und wird nur bei Ansicht, Groesse,
+ *  Farben oder Muster neu gemalt. Anschlag-Leuchten und
+ *  laufender Schritt sind kleine Ueberlagerungen direkt auf
+ *  dem Bildschirm; beim Ausklingen wird nur der betroffene
+ *  Ausschnitt aus dem Cache wiederhergestellt (Dirty-Rect,
+ *  siehe glogic.goh). Version 1.0 malte dagegen bei jedem
+ *  Leucht-Tick (60-mal je Sekunde) die ganze Szene neu -
+ *  auf echter Hardware dauerte das laenger als ein Schritt.
+ *  Klaenge werden immer vor dem Zeichnen bestellt, damit
+ *  das Bild den Takt nie aufhaelt. Beschriftungen stehen in
+ *  den Systemschriften Berkeley, Bison, Esquire und
+ *  University (eingefaerbt wie bisher).
+ *  Gezaehlt wird mit TimerGetCount() (60 Ticks je Sekunde)
+ *  und Rest-Akkumulator: kein Weglaufen des Tempos.
+ *
+ *  SPDX-License-Identifier: Apache-2.0
+ *  2026 (c) Johannes Moeller, Syhra
+ *
+ ***********************************************************************/
+
+/* So liest sich diese Datei:
+ *   1. Konstanten und Klassen mit ihren Nachrichten (MSG_...).
+ *   2. Ressourcen: Programmobjekt, Symbole, Texte, Klaenge und
+ *      die komplette Oberflaeche als @object-Beschreibungen.
+ *   3. Der gemeinsame Zustand und der Klang (Mischer und
+ *      FM-Ersatz) im Prozess-Thread.
+ *   4. Der Prozess: Start/Ende und Einstellungen (GEOS.INI).
+ *   5. Das Zeichnen der drei Ansichten (UI-Thread), doppelt
+ *      gepuffert.
+ *   6. Der Ablauf: Sequencer-Timer, Maus und Tastatur.
+ * Die reine Logik (Muster, Rhythmen, Tempo, Geometrie) steht
+ * in glogic.goh und wird vom Pruefstand in test/ mit gcc
+ * geprueft. @call schickt eine Nachricht synchron, @send
+ * asynchron ueber die Warteschlange des Empfaengers. */
+@include <stdapp.goh>
+@include <Objects/helpCC.goh>
+/* clipbrd.goh: ClipboardGetClipboardFile() fuer die Puffer-Bitmap */
+@include <Objects/clipbrd.goh>
+#include <timer.h>
+#include <string.h>
+#include <input.h>
+#include <initfile.h>
+#include <sound.h>
+
+/***********************************************************************
+ *              Konstanten
+ ***********************************************************************/
+
+#define HELP_FILE   "GeoDrum Hilfe"
+#define INI_CAT     "GeoDrum"
+#define SAMPLE_RATE 11025
+
+/* Auswahlwerte der Menues; sie stehen zugleich als Kennungen
+ * in den Listenobjekten und werden in der GEOS.INI gespeichert. */
+#define COL_16      0
+#define COL_RGB     1
+#define OUT_DIGITAL 0
+#define OUT_SYNTH   1
+
+/* Anschlag-Leuchten: so viele Timer-Ticks (1/60 s) leuchtet
+ * ein Instrument nach einem Anschlag nach. */
+#define FLASH_TICKS 7
+
+/* Logische Farben CL_...: Index in die Farbtabelle colTab
+ * weiter unten, Reihenfolge muss uebereinstimmen. Gezeichnet
+ * wird immer mit diesen Namen, nie direkt mit RGB, damit
+ * dieselbe Zeichnung in 16 Farben und Echtfarben geht.
+ * CL_INST0..11 sind die Erkennungsfarben der Spuren
+ * (Pads und Sequencer-Zellen), Reihenfolge wie IN_... */
+#define CL_BG       0           /* Buehne dunkel */
+#define CL_FLOOR    1           /* Buehnenboden */
+#define CL_TAB      2           /* Reiter nicht gewaehlt */
+#define CL_TABSEL   3           /* Reiter gewaehlt */
+#define CL_TABTEXT  4
+#define CL_INK      5           /* Schrift dunkel */
+#define CL_WHITE    6
+#define CL_SHELL    7           /* Kessel rot */
+#define CL_SHELLHI  8           /* Kessel Lichtkante */
+#define CL_HEAD     9           /* Fell cremeweiss */
+#define CL_RIM      10          /* Rand/Umriss */
+#define CL_CYMB     11          /* Becken gold */
+#define CL_CYMBHI   12          /* Becken hell (Anschlag) */
+#define CL_HARD     13          /* Staender grau */
+#define CL_HARDD    14          /* Staender dunkel */
+#define CL_FLASH    15          /* Anschlag-Ring */
+#define CL_PAD      16          /* Pad-Grund */
+#define CL_PADD     17          /* Pad dunkle Kante */
+#define CL_CELLOFF  18          /* Sequencer-Zelle aus */
+#define CL_CURCOL   19          /* laufende Spalte */
+#define CL_LABEL    20          /* Beschriftung hell */
+#define CL_HINTBG   21          /* Statuszeile */
+#define CL_STEPOFF  22          /* Schritt-Punkt aus */
+#define CL_INST0    23          /* Bass Drum */
+#define CL_INST1    24          /* Snare */
+#define CL_INST2    25          /* Hi-Hat */
+#define CL_INST3    26          /* Crash */
+#define CL_INST4    27          /* Ride */
+#define CL_INST5    28          /* Tom hoch */
+#define CL_INST6    29          /* Tom tief */
+#define CL_INST7    30          /* Standtom */
+#define CL_INST8    31          /* Synth-Bass */
+#define CL_INST9    32          /* Synth-Pluck */
+#define CL_INST10   33          /* Arpeggio */
+#define CL_INST11   34          /* Synth-Pad */
+#define NCOLORS     35
+
+/* Reine Logik: Instrumente, Muster, Rhythmen, Tempo und die
+ * Geometrie aller Ansichten (auch vom Pruefstand benutzt). */
+@include "glogic.goh"
+
+/***********************************************************************
+ *              Klassen
+ ***********************************************************************/
+
+/* Drei eigene Klassen:
+ * - GProcessClass: der Prozess-Thread. Er besitzt die Klang-
+ *   Hardware und mischt die Klaenge; MSG_GP_HIT ist ein
+ *   Live-Anschlag, MSG_GP_STEP alle Klaenge eines Muster-
+ *   Schritts (Bitmaske). Lautstaerke- und Ausgabe-Menue gehen
+ *   direkt an ihn (destination = process).
+ * - GContentClass: Inhalt der GenView, faengt die Tastatur ab
+ *   und meldet Groessenaenderungen des Fensters.
+ * - GDrumClass: die Zeichenflaeche selbst (UI-Thread):
+ *   Zeichnen, Sequencer-Timer, Maus und die Apply-Nachrichten
+ *   der Bedienleiste und der Menues. */
+@class GProcessClass, GenProcessClass;
+    @message void MSG_GP_HIT(word instr, word vel);
+    @message void MSG_GP_STEP(word mask, word step);
+    @message void MSG_GP_ALL_OFF();
+    @message void MSG_GP_PUMP();
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_GP_SET_VOLUME;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_GP_SET_OUTPUT;
+@endc;
+
+@class GContentClass, VisContentClass;
+    @message void MSG_GD_REDRAW();
+@endc;
+
+@class GDrumClass, VisClass;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_GD_SET_VIEW;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_GD_SET_COLORS;
+    @message (GEN_ITEM_GROUP_APPLY_MSG) MSG_GD_SET_PRESET;
+    @message (GEN_VALUE_APPLY_MSG) MSG_GD_SET_TEMPO;
+    @message void MSG_GD_TOGGLE();
+    @message void MSG_GD_CLEAR();
+    @message void MSG_GD_FULLSCREEN();
+    @message void MSG_GD_ANIM();
+    @message void MSG_GD_KEY(word character, word flags, word state);
+@endc;
+
+/* neverSaved: Das Prozessobjekt kommt nicht in die Zustands-
+ * datei, es wird bei jedem Start neu erzeugt (Einstellungen
+ * stehen in der GEOS.INI). */
+@classdecl GProcessClass, neverSaved;
+@classdecl GContentClass;
+@classdecl GDrumClass;
+
+/***********************************************************************
+ *              Programmsymbol, Texte, Klaenge
+ ***********************************************************************/
+
+/* Programmressource: Anwendungsobjekt mit seinen Symbolen
+ * (Text und vier Bildgroessen fuer GeoManager und Fenster),
+ * Hauptfenster als Kind und Name der Hilfedatei. */
+@start AppResource;
+
+@object GenApplicationClass GApp = {
+    GI_visMoniker = list { @GTextMoniker, @GLargeIconMoniker,
+                           @GSmallIconMoniker, @GTinyIconMoniker,
+                           @GMiniIconMoniker };
+    GI_comp = @GPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @GPrimary;
+    ATTR_GEN_HELP_FILE = HELP_FILE;
+}
+
+@visMoniker GTextMoniker = "GeoDrum";
+
+@end AppResource;
+
+/* Bildsymbole und Logo fuer das Info-Fenster, aus den
+ * erzeugten .goh-Dateien (tools/make_icon.py). */
+@start ICONRESOURCE, data;
+@include "gicon.goh"
+@include "glogo.goh"
+@end ICONRESOURCE;
+
+/* Sichtbare Texte als eigene Ressource, damit sie im ResEdit
+ * uebersetzt werden koennen. Felder durch senkrechte Striche
+ * getrennt, Reihenfolge wie die Instrumente bzw. Rhythmen.
+ * GEOS-Zeichensatz: \212 = ae, \232 = oe, \237 = ue,
+ * \247 = ss, \200 = Ae, \205 = Oe, \206 = Ue (oktal, weil
+ * goc nach \x.. weitere Hex-Ziffern mitlesen wuerde).
+ * Beim Start wird die Ressource fest im Speicher gehalten,
+ * damit STR() unten jederzeit direkt zeigen kann. */
+@start StringsUI, data;
+
+@chunk char StrStart[]       = "Start";
+@chunk char StrStopp[]       = "Stopp";
+@chunk char StrInstrNames[]  = "Bass Drum|Snare|Hi-Hat|Crash|Ride|"
+                               "Tom hoch|Tom tief|Standtom|"
+                               "Synth-Bass|Synth-Pluck|Arpeggio|"
+                               "Synth-Pad";
+@chunk char StrPresetNames[] = "Rock|Pop|Funk|Techno|Disco|Ballade|"
+                               "Eigenes Muster";
+@chunk char StrViewNames[]   = "Schlagzeug|Pads|Sequencer";
+@chunk char StrHintKit[]     = "Anklicken oder Tasten Q W E R / A S D F";
+@chunk char StrHintPads[]    = "Pads anklicken (unten = kr\212ftiger)";
+@chunk char StrHintSeq[]     = "Schritte anklicken, Ziehen malt";
+@chunk char StrSchritt[]     = "Schritt";
+@chunk char StrBpm[]         = "BPM";
+
+@end StringsUI;
+
+/* Die zwoelf PCM-Klaenge in sieben Ressourcen (SoundTief,
+ * SoundMitte, SoundHoch, SoundCrash, SoundSynth1,
+ * SoundSynth2, SoundSynth3), erzeugt von tools/gen_data.py.
+ * InitSndChunks() traegt sie ein. */
+@include "gsound.goh"
+
+/***********************************************************************
+ *              Oberflaeche
+ ***********************************************************************/
+
+/* Oberflaeche als Objektbeschreibungen. GI_comp listet die
+ * Kinder, GII_visibility macht aus einer Gruppe ein Menue
+ * (GIV_POPUP) oder einen Dialog. Listen und Knoepfe schicken
+ * ihre Nachricht an das eingetragene Ziel: an die Zeichen-
+ * flaeche im UI-Thread oder an den Prozess (Klang-Menues). */
+@start Interface;
+
+/* Hauptfenster: Menues, Zeichenflaeche, Bedienleiste und der
+ * (zunaechst geschlossene) Info-Dialog. Anders als beim
+ * Metronom ist das Fenster frei vergroesserbar und maximier-
+ * bar: Die Zeichenflaeche waechst mit (siehe GView), alle
+ * Ansichten zeichnen proportional. Start klein, mittig. */
+@object GenPrimaryClass GPrimary = {
+    GI_comp = @GFileMenu, @GViewMenu, @GSoundMenu, @GView,
+              @GToolbar, @GAboutDialog;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+    HINT_CENTER_WINDOW;
+    ATTR_GEN_HELP_CONTEXT = "TOC";
+}
+
+/* ---------- Datei (Beenden fuegt die UI selbst an) ---------- */
+
+@object GenInteractionClass GFileMenu = {
+    GI_comp = @GInfoTrigger;
+    GII_visibility = GIV_POPUP;
+    ATTR_GEN_INTERACTION_GROUP_TYPE = (GIGT_FILE_MENU);
+}
+
+@object GenTriggerClass GInfoTrigger = {
+    GI_visMoniker = 'I', "Info \237ber GeoDrum";
+    GTI_destination = @GAboutDialog;
+    GTI_actionMsg = MSG_GEN_INTERACTION_INITIATE;
+    HINT_TRIGGER_BRINGS_UP_WINDOW;
+}
+
+/* Info-Dialog wie bei Metronom, Klavier und GTSFree: modal,
+ * nur ueber den Menuepunkt zu oeffnen, mit Name, Version,
+ * Logo und OK. OK schliesst (GA_SIGNAL_INTERACTION_COMPLETE),
+ * ist Standardaktion (Enter) und traegt zusaetzlich die
+ * Kennzeichnung IC_OK plus ESC-Kuerzel, damit auch die
+ * ESC-Taste den Dialog schliesst (bei GTSFree 1.3 gelernt:
+ * ohne beides bleibt ESC wirkungslos). */
+@object GenInteractionClass GAboutDialog = {
+    GI_visMoniker = "Info \237ber GeoDrum";
+    GI_comp = @GAboutLine1, @GAboutLine2, @GAboutLogoGlyph,
+              @GAboutLine4, @GAboutLine5, @GAboutOK;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_MODAL | GIA_NOT_USER_INITIATABLE;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+}
+@object GenGlyphClass GAboutLine1 = { GI_visMoniker = "GeoDrum"; }
+@object GenGlyphClass GAboutLine2 = { GI_visMoniker = "Version 1.1"; }
+@object GenGlyphClass GAboutLogoGlyph = { GI_visMoniker = list { @GAboutLogo }; }
+@object GenGlyphClass GAboutLine4 = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
+@object GenGlyphClass GAboutLine5 = { GI_visMoniker = "Johannes M\232ller, Syhra"; }
+@object GenTriggerClass GAboutOK = {
+    GI_visMoniker = "OK";
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE
+                        | GA_KBD_SEARCH_PATH;
+    GI_kbdAccelerator = @specificUI ESCAPE;
+    ATTR_GEN_TRIGGER_INTERACTION_COMMAND = { IC_OK };
+    HINT_SEEK_REPLY_BAR;
+    HINT_DEFAULT_DEFAULT_ACTION;
+}
+
+/* ---------- Ansicht ---------- */
+
+/* Ansicht-Menue: dieselbe Ansichtswahl wie die Reiter im
+ * Fenster, dazu Vollbild und Farbtiefe. Alles geht an die
+ * Zeichenflaeche, die danach neu zeichnet; das Muster laeuft
+ * beim Umschalten unveraendert weiter. */
+@object GenInteractionClass GViewMenu = {
+    GI_visMoniker = 'A', "Ansicht";
+    GI_comp = @GViewList, @GFullTrigger, @GColorGroup;
+    GII_visibility = GIV_POPUP;
+}
+
+@object GenItemGroupClass GViewList = {
+    GI_comp = @GViewKit, @GViewPads, @GViewSeq;
+    GIGI_selection = VIEW_KIT;
+    GIGI_destination = @GDrum;
+    GIGI_applyMsg = MSG_GD_SET_VIEW;
+}
+@object GenItemClass GViewKit = {
+    GI_visMoniker = 'S', "Schlagzeug (mit Maus spielen)";
+    GII_identifier = VIEW_KIT;
+}
+@object GenItemClass GViewPads = {
+    GI_visMoniker = 'P', "Pads";
+    GII_identifier = VIEW_PADS;
+}
+@object GenItemClass GViewSeq = {
+    GI_visMoniker = 'q', "Sequencer (Muster)";
+    GII_identifier = VIEW_SEQ;
+}
+
+@object GenTriggerClass GFullTrigger = {
+    GI_visMoniker = 'V', "Vollbild ein/aus (F11)";
+    GTI_destination = @GDrum;
+    GTI_actionMsg = MSG_GD_FULLSCREEN;
+}
+
+@object GenInteractionClass GColorGroup = {
+    GI_comp = @GColorList;
+    GII_visibility = GIV_SUB_GROUP;
+}
+@object GenItemGroupClass GColorList = {
+    GI_comp = @GCol16, @GColRGB;
+    GIGI_selection = COL_RGB;
+    GIGI_destination = @GDrum;
+    GIGI_applyMsg = MSG_GD_SET_COLORS;
+}
+@object GenItemClass GCol16 = {
+    GI_visMoniker = 'F', "16 Farben";
+    GII_identifier = COL_16;
+}
+@object GenItemClass GColRGB = {
+    GI_visMoniker = 'E', "Echtfarben (RGB)";
+    GII_identifier = COL_RGB;
+}
+
+/* ---------- Klang ---------- */
+
+/* Klang-Menue: Lautstaerke und Ausgabe, beides an den
+ * Prozess, weil dort die Klang-Hardware haengt. */
+@object GenInteractionClass GSoundMenu = {
+    GI_visMoniker = 'K', "Klang";
+    GI_comp = @GVolMenu, @GOutGroup;
+    GII_visibility = GIV_POPUP;
+}
+
+@object GenInteractionClass GVolMenu = {
+    GI_visMoniker = 'L', "Lautst\212rke";
+    GI_comp = @GVolList;
+    GII_visibility = GIV_POPUP;
+}
+@object GenItemGroupClass GVolList = {
+    GI_comp = @GVol1, @GVol2, @GVol3, @GVol4;
+    GIGI_selection = 75;
+    GIGI_destination = process;
+    GIGI_applyMsg = MSG_GP_SET_VOLUME;
+}
+@object GenItemClass GVol1 = { GI_visMoniker = 'l', "leise";      GII_identifier = 30; }
+@object GenItemClass GVol2 = { GI_visMoniker = 'm', "mittel";     GII_identifier = 50; }
+@object GenItemClass GVol3 = { GI_visMoniker = 'a', "laut";       GII_identifier = 75; }
+@object GenItemClass GVol4 = { GI_visMoniker = 's', "sehr laut";  GII_identifier = 100; }
+
+@object GenInteractionClass GOutGroup = {
+    GI_comp = @GOutList;
+    GII_visibility = GIV_SUB_GROUP;
+}
+@object GenItemGroupClass GOutList = {
+    GI_comp = @GOutDigital, @GOutSynth;
+    GIGI_selection = OUT_DIGITAL;
+    GIGI_destination = process;
+    GIGI_applyMsg = MSG_GP_SET_OUTPUT;
+}
+@object GenItemClass GOutDigital = {
+    GI_visMoniker = 'o', "Soundkarte (echte Kl\212nge)";
+    GII_identifier = OUT_DIGITAL;
+}
+@object GenItemClass GOutSynth = {
+    GI_visMoniker = 'F', "FM-Synthesizer / PC-Lautsprecher";
+    GII_identifier = OUT_SYNTH;
+}
+
+/* ---------- Zeichenflaeche: waechst mit dem Fenster ---------- */
+
+/* Ansicht der Zeichenflaeche: Inhalt ist GContent, fokussier-
+ * bar und bekommt alle Tastaturzeichen (auch F1/F11 und
+ * Pfeile). Sie waechst in beide Richtungen mit dem Fenster;
+ * Anfangsgroesse klein (470 x 300), Mindestgroesse 340 x 220,
+ * damit Beschriftungen lesbar bleiben. Anfangs Fokus und
+ * Ziel der Tastatur, damit Leertaste und Spieltasten ohne
+ * vorherigen Klick wirken. */
+@object GenViewClass GView = {
+    GVI_content = @GContent;
+    GVI_attrs = @default | GVA_FOCUSABLE | GVA_SEND_ALL_KBD_CHARS;
+    GVI_color = { C_BLACK, 0, 0, 0 };
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_EXPAND_HEIGHT_TO_FIT_PARENT;
+    HINT_INITIAL_SIZE = { SST_PIXELS | 470, SST_PIXELS | 300, 0 };
+    HINT_MINIMUM_SIZE = { SST_PIXELS | 340, SST_PIXELS | 220, 0 };
+    HINT_DEFAULT_FOCUS;
+    HINT_DEFAULT_TARGET;
+}
+
+/* ---------- Bedienleiste ---------- */
+
+/* Bedienleiste unter der Zeichenflaeche: Start/Stopp, Tempo,
+ * Rhythmus-Auswahl und Loeschen, ueber die Fensterbreite
+ * verteilt. Sie bleibt in allen Ansichten sichtbar, damit
+ * man das Muster auch vom Schlagzeug-Bild aus starten kann. */
+@object GenInteractionClass GToolbar = {
+    GI_comp = @GStartTrigger, @GTempoValue, @GPresetBox,
+              @GClearTrigger;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_FULL_JUSTIFY_CHILDREN_HORIZONTALLY;
+}
+
+@object GenTriggerClass GStartTrigger = {
+    GI_visMoniker = "Start";
+    GTI_destination = @GDrum;
+    GTI_actionMsg = MSG_GD_TOGGLE;
+}
+
+/* Tempo-Eingabefeld mit Drehknoepfen, 60 bis 200 Schlaege
+ * je Minute. Werte sind WWFixed (Festkomma), daher
+ * MakeWWFixed(); jede Aenderung geht als MSG_GD_SET_TEMPO
+ * an die Zeichenflaeche und wirkt sofort, auch im Lauf. */
+@object GenValueClass GTempoValue = {
+    GI_visMoniker = 'e', "Tempo:";
+    GVLI_value = MakeWWFixed(120);
+    GVLI_minimum = MakeWWFixed(TEMPO_MIN);
+    GVLI_maximum = MakeWWFixed(TEMPO_MAX);
+    GVLI_increment = MakeWWFixed(1);
+    GVLI_destination = @GDrum;
+    GVLI_applyMsg = MSG_GD_SET_TEMPO;
+}
+
+/* Aufklapplisten zeigen ihren eigenen Namen nicht: Rahmen
+ * mit Beschriftung um die Rhythmus-Liste. */
+@object GenInteractionClass GPresetBox = {
+    GI_visMoniker = 'R', "Rhythmus:";
+    GI_comp = @GPresetList;
+    HINT_PLACE_MONIKER_TO_LEFT;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+}
+
+/* Fertige Rhythmen plus "Eigenes Muster" (Kennung 6, wird
+ * automatisch gewaehlt, sobald ein Schritt geaendert wird;
+ * von Hand gewaehlt laedt er nichts). Ein Rhythmus setzt
+ * Muster und Tempo, auch mitten im Lauf. */
+@object GenItemGroupClass GPresetList = {
+    GI_comp = @GPre0, @GPre1, @GPre2, @GPre3, @GPre4, @GPre5, @GPre6;
+    GIGI_selection = 0;
+    GIGI_destination = @GDrum;
+    GIGI_applyMsg = MSG_GD_SET_PRESET;
+    HINT_ITEM_GROUP_MINIMIZE_SIZE;
+    HINT_ITEM_GROUP_DISPLAY_CURRENT_SELECTION;
+}
+@object GenItemClass GPre0 = { GI_visMoniker = "Rock";           GII_identifier = 0; }
+@object GenItemClass GPre1 = { GI_visMoniker = "Pop";            GII_identifier = 1; }
+@object GenItemClass GPre2 = { GI_visMoniker = "Funk";           GII_identifier = 2; }
+@object GenItemClass GPre3 = { GI_visMoniker = "Techno";         GII_identifier = 3; }
+@object GenItemClass GPre4 = { GI_visMoniker = "Disco";          GII_identifier = 4; }
+@object GenItemClass GPre5 = { GI_visMoniker = "Ballade";        GII_identifier = 5; }
+@object GenItemClass GPre6 = { GI_visMoniker = "Eigenes Muster"; GII_identifier = 6; }
+
+@object GenTriggerClass GClearTrigger = {
+    GI_visMoniker = 'L', "L\232schen";
+    GTI_destination = @GDrum;
+    GTI_actionMsg = MSG_GD_CLEAR;
+}
+
+@end Interface;
+
+/* Inhalt der GenView in eigener Ressource: GContent ist so
+ * breit/hoch wie die Ansicht (VCNA_SAME_WIDTH/HEIGHT_AS_VIEW)
+ * und enthaelt nur die Zeichenflaeche GDrum. Der UI-Thread
+ * zeichnet und zaehlt die Schritte; der Prozess-Thread
+ * mischt die Klaenge und kann kurz blockieren, ohne dass
+ * Bild oder Tempo stehen bleiben. */
+@start Content;
+
+@object GContentClass GContent = {
+    VCI_comp = @GDrum;
+    VCNI_view = GView;
+    VCNI_attrs = @default | VCNA_SAME_WIDTH_AS_VIEW | VCNA_SAME_HEIGHT_AS_VIEW;
+}
+
+@object GDrumClass GDrum = {
+}
+
+@end Content;
+
+/***********************************************************************
+ *              Zustand
+ ***********************************************************************/
+
+/* Gemeinsamer Zustand. Einstellungen mit den Anfangswerten,
+ * die ReadSettings() beim Start aus der GEOS.INI ueberschreibt
+ * und WriteSettings() beim Beenden zurueckschreibt. pattern[]
+ * ist das Muster (Bit je Schritt, siehe glogic.goh), sPreset
+ * der gewaehlte Rhythmus oder PRESET_CUSTOM.
+ * sVol und sOut liest der Prozess-Thread beim Spielen, die
+ * uebrigen der UI-Thread; geschrieben werden sie jeweils nur
+ * von einer Seite, daher keine Sperren. sRun liest der
+ * Prozess nur (Stream anlassen, solange das Muster laeuft). */
+static word    sTempo = 120;
+static byte    sView = VIEW_KIT;
+static byte    sRgb = 1;
+static byte    sPreset = 0;
+static byte    sVol = 75;
+static byte    sOut = OUT_DIGITAL;
+static word    pattern[NTRACK];
+
+/* Laufzustand, nur vom UI-Thread angefasst:
+ * sRun: laeuft der Sequencer? sStep: laufender Schritt 0..15.
+ * sLast: letzte TimerGetCount()-Zeit (60 Ticks je Sekunde),
+ * sAcc: Rest-Akkumulator der Tempo-Rechnung (TempoAdvance).
+ * flash[i]: restliche Leucht-Ticks des Instruments i.
+ * sTimerPending verhindert doppelte Timer. */
+static Boolean sRun;
+static Boolean sTimerPending;
+static TimerHandle sTimer;
+static word    sTimerId;
+static dword   sLast;          /* letzter Timer-Tick (Leuchten) */
+static dword   sStepLast;      /* letzter Schritt-Zeitpunkt */
+static dword   sAcc;
+static byte    sStep;
+static byte    flash[NTRACK];
+
+/* Maus-Zustand (UI-Thread): mouseDown und mouseInstr fuer das
+ * Ziehen ueber Instrumente/Pads (Gleiten spielt jedes neue
+ * Instrument an), painting/paintOn fuer das Malen im
+ * Sequencer (erster Klick bestimmt an oder aus). */
+static Boolean mouseDown;
+static sword   mouseInstr = -1;
+static Boolean painting;
+static Boolean paintOn;
+
+/* Zeichenflaeche: aktuelle Groesse W/H (waechst mit dem
+ * Fenster, Anfangswerte wie HINT_INITIAL_SIZE), Ursprung im
+ * Fenster und Zeichenkontext der laufenden Zeichnung. Alle
+ * Paint-Funktionen zeichnen in curGs mit flaechenbezogenen
+ * Koordinaten; wer eine Zeichnung beginnt, setzt curGs und
+ * die Verschiebung um orgX/orgY. */
+static sword   W = 470, H = 300;
+static sword   orgX, orgY;
+static GStateHandle curGs;
+
+/* Bild-Cache fuer die ruhende Szene (nur UI-Thread, ab
+ * Version 1.1): sBufBlock ist die HugeBitmap in der
+ * Clipboard-VM-Datei, sBufGs ihr Zeichenkontext. Darin
+ * steht die Szene ohne Anschlag-Leuchten und ohne
+ * laufenden Schritt; sie wird nur neu gemalt, wenn sich
+ * Ansicht, Fenstergroesse, Farben oder Muster aendern
+ * (sBufValid = FALSE). Alles Bewegte wird als kleine
+ * Ueberlagerung direkt auf den Bildschirm gezeichnet und
+ * spaeter aus dem Cache wiederhergestellt - so kostet ein
+ * Anschlag nur noch seinen eigenen Ausschnitt statt der
+ * ganzen Szene (das war das Holpern in 1.0).
+ * sBufW/sBufH/sBufRgb merken, fuer welche Groesse und
+ * Farbtiefe die Bitmap angelegt wurde. NullHandle heisst
+ * "kein Puffer" - dann wird wie in 1.0 direkt und komplett
+ * gezeichnet (Speicher zu knapp). Angelegt erst beim
+ * ersten Zeichnen, freigegeben beim Schliessen
+ * (Vorab-Deklaration fuer das Programmende). */
+static VMBlockHandle sBufBlock;
+static GStateHandle  sBufGs;
+static sword         sBufW, sBufH;
+static byte          sBufRgb;
+static Boolean       sBufValid;
+/* paintStatic: TRUE, waehrend die ruhende Szene in den
+ * Cache gemalt wird (Leuchten und laufender Schritt
+ * bleiben dann weg, sie kommen als Ueberlagerung dazu).
+ * FALSE beim direkten Zeichnen ohne Cache und bei den
+ * Ueberlagerungen selbst. */
+static Boolean       paintStatic;
+/* Bildschirm-Kontext waehrend einer Teil-Aktualisierung
+ * (curGs zeigt dann kurz in den Cache). */
+static GStateHandle  sScreenGs;
+static void FreeBuffer(void);
+static void InvalidateCache(void);
+
+/* Klang-Hardware, nur vom Prozess-Thread benutzt: hStream
+ * ist der Sample-Kanal der Soundkarte (NullHandle ohne
+ * passende Karte), dacOn sagt, ob er eingeschaltet ist.
+ * sndChunk[i]/sndLen[i]: PCM-Klang des Instruments i und
+ * seine Laenge in Abtastwerten. hFm[i]: FM-Stimme des
+ * Instruments i (NullHandle, wenn nicht zu bekommen). */
+static MemHandle hStream;
+static Boolean   dacOn;
+static optr      sndChunk[NTRACK];
+static word      sndLen[NTRACK];
+static MemHandle hFm[NTRACK];
+static word      nFm;
+
+/* Text-Chunk direkt als C-Zeichenkette lesen. Geht nur, weil
+ * die StringsUI-Ressource beim Start festgehalten wird. */
+#define STR(o)  ((char *) LMemDeref(o))
+
+/* Traegt die Adressen der zwoelf PCM-Klaenge in sndChunk
+ * ein, in der Reihenfolge der Spuren-Nummern (acht
+ * Schlagzeug, vier Synthesizer). Die @-Namen sind die
+ * Chunk-Adressen aus gsound.goh. */
+static void
+InitSndChunks(void)
+{
+    sndChunk[IN_BASS]    = @SndBass;
+    sndChunk[IN_SNARE]   = @SndSnare;
+    sndChunk[IN_HIHAT]   = @SndHiHat;
+    sndChunk[IN_CRASH]   = @SndCrash;
+    sndChunk[IN_RIDE]    = @SndRide;
+    sndChunk[IN_TOMHOCH] = @SndTomHoch;
+    sndChunk[IN_TOMTIEF] = @SndTomTief;
+    sndChunk[IN_STAND]   = @SndStand;
+    sndChunk[IN_SYNBASS] = @SndSynBass;
+    sndChunk[IN_SYNPLUCK] = @SndSynPluck;
+    sndChunk[IN_SYNARP]  = @SndSynArp;
+    sndChunk[IN_SYNPAD]  = @SndSynPad;
+}
+
+/***********************************************************************
+ *              Klang: Mischer und FM-Ersatz (Prozess-Thread)
+ ***********************************************************************/
+
+/* Die Klangfunktionen liegen in einem eigenen Codesegment,
+ * damit sie nur bei Bedarf in den Speicher geholt werden. */
+#pragma code_seg("SoundCode")
+
+/* Mischer: Die Soundkarte spielt Klaenge nur nacheinander,
+ * ein Muster mit Bass, Snare und Hi-Hat zugleich plus
+ * Live-Spiel braucht aber gleichzeitige Klaenge. Darum
+ * mischt der Prozess-Thread selbst: Bis zu NVOICE Stimmen
+ * (je ein laufender PCM-Klang) werden in Abschnitten von
+ * CHUNK Abtastwerten zusammengerechnet und dem Sample-Kanal
+ * uebergeben, LOOKAHEAD Abtastwerte vor der Uhr (wie beim
+ * Klavier). Das ergibt eine kleine, gleichmaessige
+ * Verzoegerung von rund 50 ms - Muster und Live-Anschlag
+ * bleiben zueinander im Takt. */
+#define NVOICE    16
+#define CHUNK     128           /* Abtastwerte je Uebergabe */
+#define LOOKAHEAD 512           /* so weit rechnen wir voraus */
+
+typedef struct {
+    byte  on;                   /* Stimme klingt */
+    byte  instr;                /* Spur 0..11 */
+    byte  vel;                  /* Anschlagstaerke 1..127 */
+    dword pos;                  /* Position im Klang, Festkomma
+                                   16.16 (obere Haelfte = Abtastwert).
+                                   Festkomma, weil Synth-Klaenge
+                                   schneller/langsamer laufen, um
+                                   die Melodietonne zu treffen. */
+    word  rate;                 /* Geschwindigkeit mal 256
+                                   (256 = Original, Schlagzeug) */
+    dword start;                /* Startzaehler (aelteste stehlen) */
+} Voice;
+
+static Voice   voice[NVOICE];
+static dword   voiceSeq;        /* zaehlt jeden Anschlag */
+static byte    outBuf[CHUNK];
+static sdword  mixBuf[CHUNK];
+static dword   t0;              /* Stream-Start (Ticks) */
+static dword   sent;            /* schon uebergebene Abtastwerte */
+static Boolean pumpPending;
+static TimerHandle hPump;
+static word    pumpId;
+static word    idleTicks;       /* Ticks ohne Klang (Stream aus) */
+
+/* TRUE, solange eine Stimme klingt. */
+static Boolean
+VoicesRunning(void)
+{
+    word i;
+    for (i = 0; i < NVOICE; i++) if (voice[i].on) return TRUE;
+    return FALSE;
+}
+
+/* Einen Abschnitt von CHUNK Abtastwerten mischen: erst alle
+ * Stimmen aufaddieren (PCM-Wert minus Mitte 128, mal
+ * Anschlagstaerke), dann auf Ausgangspegel bringen,
+ * Lautstaerke anwenden und weich begrenzen, damit viele
+ * gleichzeitige Klaenge nicht hart verzerren. Die Klang-
+ * Ressourcen werden fuer den Abschnitt festgehalten
+ * (MemLock), damit GEOS sie nicht verschiebt; danach wieder
+ * freigegeben, sie bleiben also nicht im Speicher gepinnt. */
+static void
+RenderChunk(void)
+{
+    word i, n;
+    const byte *pcm[NTRACK];
+    word need = 0;              /* Bitmaske der gebrauchten Klaenge */
+
+    for (i = 0; i < CHUNK; i++) mixBuf[i] = 0;
+    /* Nur die Klang-Ressourcen festhalten, die wirklich
+     * klingen (in 1.0 wurden alle acht je Abschnitt
+     * gesperrt, auch bei einem einzigen Anschlag - unnoetige
+     * Arbeit im Takt des Mischers). */
+    for (n = 0; n < NVOICE; n++) {
+        if (voice[n].on) need |= (word) (1 << voice[n].instr);
+    }
+    for (i = 0; i < NTRACK; i++) {
+        pcm[i] = 0;
+        if (need & (word) (1 << i)) {
+            MemLock(OptrToHandle(sndChunk[i]));
+            pcm[i] = (const byte *) LMemDeref(sndChunk[i]);
+        }
+    }
+    for (n = 0; n < NVOICE; n++) {
+        Voice *v = &voice[n];
+        const byte *p;
+        dword len, inc;
+        word cnt, k;
+        if (!v->on) continue;
+        p = pcm[v->instr];
+        len = sndLen[v->instr];
+        if ((v->pos >> 16) >= len) { v->on = 0; continue; }
+        /* Wie viele Ausgangs-Abtastwerte liefert der Rest
+         * des Klangs bei dieser Geschwindigkeit noch?
+         * (Rest * 256 / rate, plus einer fuer den Anfang.) */
+        cnt = (word) (((len - (v->pos >> 16)) * 256UL) / v->rate + 1);
+        if (cnt > CHUNK) cnt = CHUNK;
+        inc = (dword) v->rate << 8;     /* 16.16-Schritt je Wert */
+        for (k = 0; k < cnt; k++) {
+            dword idx = v->pos >> 16;
+            if (idx >= len) break;
+            mixBuf[k] += (sdword) ((sword) p[idx] - 128) * v->vel;
+            v->pos += inc;
+        }
+        if ((v->pos >> 16) >= len) v->on = 0;
+    }
+    for (i = 0; i < NTRACK; i++) {
+        if (need & (word) (1 << i)) MemUnlock(OptrToHandle(sndChunk[i]));
+    }
+
+    for (i = 0; i < CHUNK; i++) {
+        /* Eine Stimme mit vel 112 und Spitzenwert 118 ergibt
+         * 13216; durch 128 (>>7) sind das rund 103, also fast
+         * volle Aussteuerung. Lautstaerke in Prozent dazu.
+         * Mit zwoelf Spuren koennen mehr Klaenge zugleich
+         * kommen; die weiche Begrenzung faengt das ab, statt
+         * hart zu verzerren (kein Clipping). */
+        sdword x = ((mixBuf[i] >> 7) * sVol) / 100;
+        /* Weiche Begrenzung: oberhalb 96 nur noch ein Viertel
+         * des Ueberschusses, hoechstens 127. */
+        if (x > 96) x = 96 + (x - 96) / 4;
+        if (x < -96) x = -96 + (x + 96) / 4;
+        if (x > 127) x = 127;
+        if (x < -127) x = -127;
+        outBuf[i] = (byte) (128 + x);
+    }
+}
+
+/* Einmaligen Timer in ticks (1/60 s) auf MSG_GP_PUMP an den
+ * eigenen Prozess stellen, falls nicht schon einer laeuft;
+ * pumpPending verhindert doppelte Timer, hPump/pumpId dienen
+ * zum Stoppen beim Programmende. */
+static void
+ArmPump(word ticks)
+{
+    if (!pumpPending) {
+        pumpPending = TRUE;
+        hPump = TimerStart(TIMER_EVENT_ONE_SHOT,
+                           ConstructOptr(GeodeGetProcessHandle(), 0),
+                           ticks, MSG_GP_PUMP, 0, &pumpId);
+    }
+}
+
+/* Sample-Kanal einschalten (11025 Hz wie die Klaenge), falls
+ * vorhanden und aus; merkt Startzeit und Zaehlerstand. */
+static void
+StreamOn(void)
+{
+    if (hStream && !dacOn) {
+        if (SoundEnableSampleStream(hStream, SP_STANDARD, SAMPLE_RATE,
+                                    MANUFACTURER_ID_GEOWORKS, 0)
+            == SOUND_ERROR_NO_ERRORS) {
+            dacOn = TRUE;
+            t0 = TimerGetCount();
+            sent = 0;
+        }
+    }
+}
+
+/* Sample-Kanal ausschalten, falls er laeuft (Handle bleibt). */
+static void
+StreamOff(void)
+{
+    if (dacOn) {
+        SoundDisableSampleStream(hStream);
+        dacOn = FALSE;
+    }
+}
+
+/* Abtastwerte nachschieben, bis LOOKAHEAD vor der Uhr
+ * gerechnet sind. Solange das Muster laeuft, wird auch
+ * Stille geschoben, damit der Kanal offen und die
+ * Verzoegerung gleich bleibt; sonst nach rund 3 s ohne
+ * Klang den Kanal schliessen. Prozess-Thread. */
+static void
+Pump(void)
+{
+    dword due;
+    SampleFormatDescription sfd;
+
+    if (!dacOn) return;
+    /* Faellige Abtastwerte seit Start: Ticks (1/60 s) mal
+     * 11025/60 = 735/4. Ist sent weit zurueck (Luecke, z. B.
+     * nach Pause), neu ansetzen statt alte Stille nachzu-
+     * rechnen. DACPF_CATENATE haengt Abschnitte nahtlos an. */
+    due = (TimerGetCount() - t0) * 735UL / 4;
+    if (sent + 2048 < due) sent = due;
+    sfd.SFD_manufact = MANUFACTURER_ID_GEOWORKS;
+    sfd.SFD_format = 0;                 /* 8-Bit-PCM */
+    sfd.SFD_rate = SAMPLE_RATE;
+    sfd.SFD_playFlags = DACPF_CATENATE;
+    while ((VoicesRunning() || sRun) && sent < due + LOOKAHEAD) {
+        RenderChunk();
+        SoundPlayToSampleStream(hStream, (const word *) outBuf, CHUNK, &sfd);
+        sent += CHUNK;
+    }
+    if (VoicesRunning() || sRun) {
+        idleTicks = 0;
+        ArmPump(1);
+    } else if (++idleTicks < 90) {
+        ArmPump(2);                     /* noch 3 s bereithalten */
+    } else {
+        StreamOff();
+    }
+}
+
+/* ---- ohne Soundkarte: FM-Synthesizer / PC-Lautsprecher ---- */
+
+/* Schlagzeug-Patches des General-MIDI-Satzes je Instrument,
+ * mit der zugehoerigen Frequenz (FR_... aus sound.h: Jedes
+ * Perkussions-Instrument hat nur eine Tonhoehe, mit der es
+ * richtig klingt) und Dauer in Millisekunden. */
+typedef struct {
+    word patch;
+    word freq;
+    word ms;
+} FmDef;
+
+static const FmDef fmTab[NTRACK] = {
+    { IP_BASS_DRUM_1,    FR_BASS_DRUM_1,    250 },  /* Bass Drum */
+    { IP_ACOUSTIC_SNARE, FR_ACOUSTIC_SNARE, 180 },  /* Snare */
+    { IP_CLOSED_HI_HAT,  FR_CLOSED_HI_HAT,   80 },  /* Hi-Hat */
+    { IP_CRASH_CYMBAL_1, FR_CRASH_CYMBAL_1, 900 },  /* Crash */
+    { IP_RIDE_CYMBAL_1,  FR_RIDE_CYMBAL_1,  600 },  /* Ride */
+    { IP_HI_MID_TOM,     FR_HI_MID_TOM,     250 },  /* Tom hoch */
+    { IP_LOW_TOM,        FR_LOW_TOM,        280 },  /* Tom tief */
+    { IP_LOW_FLOOR_TOM,  FR_LOW_FLOOR_TOM,  350 },  /* Standtom */
+    /* Synthesizer: Frequenz steht hier nur als Platzhalter,
+     * FmHit nimmt die Melodietonne des Schritts. */
+    { IP_SYNTH_BASS_1,   110,              320 },   /* Synth-Bass */
+    { IP_LEAD_CHARANG,   440,              280 },   /* Synth-Pluck */
+    { IP_LEAD_SQUARE,    440,              200 },   /* Arpeggio */
+    { IP_PAD_WARM,       220,              950 }    /* Synth-Pad */
+};
+
+/* TRUE, wenn statt der Soundkarte der FM-Synthesizer
+ * spielen soll: so gewaehlt oder gar kein Sample-Kanal da.
+ * Auf dem PC-Lautsprecher bleibt davon eine Stimme uebrig,
+ * die Klaenge folgen dann nacheinander statt gleichzeitig -
+ * ehrliche Grenze der Hardware, siehe LIESMICH. */
+static Boolean
+UseFm(void)
+{
+    return sOut == OUT_SYNTH || !hStream;
+}
+
+/* Eine Spur auf dem FM-Synthesizer anschlagen: eigene
+ * Stimme je Spur (bei weniger Stimmen teilen sich Spuren
+ * eine, instr % nFm), erst stoppen, dann mit Patch,
+ * Tonhoehe, Lautstaerke und Dauer neu einstellen. Bei den
+ * Synth-Spuren kommt die Tonhoehe aus der Melodie des
+ * Schritts (NoteFreqHz), beim Schlagzeug aus der Tabelle. */
+static void
+FmHit(word instr, word vel, word step)
+{
+    word k, freq;
+    dword vol;
+    if (!nFm || instr >= NTRACK) return;
+    freq = fmTab[instr].freq;
+    if (instr >= IN_SYNBASS) freq = NoteFreqHz(SynthNote(instr, step));
+    k = instr % nFm;
+    if (!hFm[k]) return;
+    /* Dynamic-Werte (DYNAMIC_PP=0x6800 bis DYNAMIC_FF=0xd000)
+     * sind keine Prozent: Grundwert aus der Lautstaerke-
+     * Einstellung plus Anschlaganteil, gedeckelt bei
+     * DYNAMIC_FF. */
+    vol = 0x5000UL + (dword) sVol * 0x100 + (dword) vel * 0x40;
+    if (vol > 0xd000) vol = 0xd000;
+    SoundStopMusicNote(hFm[k]);
+    SoundReallocMusicNote(hFm[k], freq, (word) vol,
+                          SSDTT_MSEC, fmTab[instr].ms,
+                          (InstrumentPatch) fmTab[instr].patch,
+                          IT_STANDARD_TABLE);
+    SoundPlayMusicNote(hFm[k], SP_STANDARD, 125, 0);
+}
+
+/* Alle FM-Stimmen stoppen. */
+static void
+FmAllOff(void)
+{
+    word i;
+    for (i = 0; i < NTRACK; i++) {
+        if (hFm[i]) SoundStopMusicNote(hFm[i]);
+    }
+}
+
+/* TRUE, waehrend ein ganzer Muster-Schritt angeschlagen
+ * wird: Trigger pumpt dann nicht je Spur (in 1.0 mischte
+ * jeder Anschlag eines Schritts eigene Abschnitte, bis zu
+ * achtmal dieselbe Arbeit), MSG_GP_STEP pumpt einmal am
+ * Ende fuer alle. */
+static Boolean deferPump;
+
+/* Eine Spur anschlagen (Muster oder Live). step sagt bei
+ * den Synth-Spuren, welche Melodietonne spielt; beim
+ * Schlagzeug und bei Live-Anschlaegen ist er ohne Belang.
+ * Digital: Stimme belegen - dasselbe Schlagzeug-Instrument
+ * startet neu (wie ein echtes Becken, das man erneut
+ * anschlaegt), Synth-Spuren duerfen dagegen ueberlappen
+ * (Pad-Flaeche), sonst freie Stimme, sonst die aelteste
+ * stehlen. Danach Kanal ggf. einschalten und sofort
+ * pumpen, damit der Klang ohne Timer-Verzug in die
+ * Warteschlange kommt. */
+static void
+Trigger(word instr, word vel, word step)
+{
+    word i, k;
+    if (instr >= NTRACK) return;
+    if (vel < 1) vel = 1;
+    if (vel > 127) vel = 127;
+    if (UseFm()) {
+        FmHit(instr, vel, step);
+        return;
+    }
+    k = NVOICE;
+    if (instr < NINSTR) {
+        for (i = 0; i < NVOICE; i++) {
+            if (voice[i].on && voice[i].instr == instr) { k = i; break; }
+        }
+    }
+    if (k == NVOICE) {
+        for (i = 0; i < NVOICE; i++) {
+            if (!voice[i].on) { k = i; break; }
+        }
+    }
+    if (k == NVOICE) {
+        k = 0;
+        for (i = 1; i < NVOICE; i++) {
+            if (voice[i].start < voice[k].start) k = i;
+        }
+    }
+    voice[k].on = 1;
+    voice[k].instr = (byte) instr;
+    voice[k].vel = (byte) vel;
+    voice[k].pos = 0;
+    /* Schlagzeug in Originaltonhoehe, Synth-Spur auf die
+     * Melodietonne des Schritts gebracht. */
+    voice[k].rate = (instr >= IN_SYNBASS)
+        ? NoteRate256(SynthNote(instr, step),
+                      synthBaseNote[instr - IN_SYNBASS])
+        : 256;
+    voice[k].start = ++voiceSeq;
+    if (!dacOn) StreamOn();
+    if (!deferPump) Pump();
+}
+
+/* Klang-Hardware beim Programmstart belegen: Sample-Kanal,
+ * falls ein Treiber Stimmen dafuer meldet, und bis zu zwoelf
+ * FM-Stimmen (mindestens eine versuchen, auch wenn der
+ * Treiber 0 meldet: PC-Lautsprecher). Ausserdem die Laengen
+ * der PCM-Klaenge einmal ausmessen. Was nicht zu bekommen
+ * ist, bleibt NullHandle; der Rest prueft das vor Gebrauch. */
+static void
+SoundInit(void)
+{
+    word                  voices = 0, i;
+    SoundDriverCapability cap;
+    SupportedEnvelopeFormat fmt;
+
+    InitSndChunks();
+    for (i = 0; i < NTRACK; i++) {
+        byte *p;
+        MemLock(OptrToHandle(sndChunk[i]));
+        p = (byte *) LMemDeref(sndChunk[i]);
+        sndLen[i] = LMemGetChunkSizePtr(p);
+        MemUnlock(OptrToHandle(sndChunk[i]));
+        voice[i].on = 0;
+        hFm[i] = NullHandle;
+    }
+    for (i = NTRACK; i < NVOICE; i++) voice[i].on = 0;
+
+    hStream = NullHandle;
+    SoundSampleDriverInfo(&voices, &cap);
+    if (voices) {
+        if (SoundAllocSampleStream(&hStream) != SOUND_ERROR_NO_ERRORS) {
+            hStream = NullHandle;
+        }
+    }
+    voices = 0;
+    SoundSynthDriverInfo(&voices, &fmt, &cap);
+    if (voices > NTRACK) voices = NTRACK;
+    if (voices == 0) voices = 1;
+    nFm = 0;
+    for (i = 0; i < voices; i++) {
+        if (SoundAllocMusicNote(IP_BASS_DRUM_1, IT_STANDARD_TABLE,
+                                FR_BASS_DRUM_1, DYNAMIC_FF,
+                                SSDTT_MSEC, 100, &hFm[i])
+            != SOUND_ERROR_NO_ERRORS) break;
+        nFm++;
+    }
+}
+
+/* Klang beim Programmende abbauen: Pump-Timer stoppen,
+ * Kanal aus und freigeben, FM-Stimmen stoppen und freigeben. */
+static void
+SoundExit(void)
+{
+    word i;
+    if (pumpPending) {
+        TimerStop(hPump, pumpId);
+        pumpPending = FALSE;
+    }
+    StreamOff();
+    if (hStream) {
+        SoundFreeSampleStream(hStream);
+        hStream = NullHandle;
+    }
+    FmAllOff();
+    for (i = 0; i < NTRACK; i++) {
+        if (hFm[i]) {
+            SoundFreeMusicNote(hFm[i]);
+            hFm[i] = NullHandle;
+        }
+    }
+    nFm = 0;
+}
+
+#pragma code_seg()
+
+/***********************************************************************
+ *              Prozess: Start, Ende, Einstellungen, Klang
+ ***********************************************************************/
+
+/* Liest die Einstellungen aus der GEOS.INI (Abschnitt
+ * [GeoDrum]). InitFileReadInteger liefert 0 bei Erfolg,
+ * deshalb steht ueberall die Verneinung. Jeder Wert wird
+ * auf seinen gueltigen Bereich geprueft, sonst bleibt der
+ * Anfangswert. Reihenfolge: erst Rhythmus laden (setzt
+ * Muster und Tempo), dann gespeichertes Tempo und ggf.
+ * eigenes Muster darueberlegen. Die Farben liest der
+ * Programmstart selbst, weil er wissen muss, ob ueberhaupt
+ * ein Wert gespeichert war. */
+static void
+ReadSettings(void)
+{
+    word w, i;
+
+    if (!InitFileReadInteger(INI_CAT, "Rhythmus", &w) && w <= PRESET_CUSTOM)
+        sPreset = (byte) w;
+    if (sPreset < NPRESET) sTempo = PatternLoadPreset(pattern, sPreset);
+    if (!InitFileReadInteger(INI_CAT, "Tempo", &w)) sTempo = ClampTempo(w);
+    if (sPreset == PRESET_CUSTOM) {
+        /* Eigenes Muster: je Spur ein Wort (Muster0..11).
+         * Muster aus Version 1.0 haben nur Muster0..7; die
+         * neuen Synth-Schluessel fehlen dann einfach und
+         * PatternLoadSaved laesst diese Spuren leer, statt
+         * das alte Muster zu zerstoeren (Migration). */
+        char key[10];
+        word saved[NTRACK];
+        word present = 0;
+        for (i = 0; i < NTRACK; i++) {
+            key[0] = 'M'; key[1] = 'u'; key[2] = 's'; key[3] = 't';
+            key[4] = 'e'; key[5] = 'r';
+            if (i < 10) {
+                key[6] = (char) ('0' + i);
+                key[7] = 0;
+            } else {
+                key[6] = '1';
+                key[7] = (char) ('0' + i - 10);
+                key[8] = 0;
+            }
+            saved[i] = 0;
+            if (!InitFileReadInteger(INI_CAT, key, &w)) {
+                saved[i] = w;
+                present |= (word) (1 << i);
+            }
+        }
+        PatternLoadSaved(pattern, saved, present);
+    }
+    if (!InitFileReadInteger(INI_CAT, "Ansicht", &w) && w <= VIEW_SEQ)
+        sView = (byte) w;
+    if (!InitFileReadInteger(INI_CAT, "Lautstaerke", &w) &&
+        (w == 30 || w == 50 || w == 75 || w == 100))
+        sVol = (byte) w;
+    if (!InitFileReadInteger(INI_CAT, "Ausgabe", &w) && w <= OUT_SYNTH)
+        sOut = (byte) w;
+}
+
+/* Schreibt alle Einstellungen in die GEOS.INI zurueck,
+ * einschliesslich des eigenen Musters (je Spur ein Wort,
+ * Muster0..11, Bit je Schritt). InitFileCommit() macht die
+ * Aenderungen dauerhaft. */
+static void
+WriteSettings(void)
+{
+    word i;
+    char key[10];
+
+    InitFileWriteInteger(INI_CAT, "Tempo", sTempo);
+    InitFileWriteInteger(INI_CAT, "Ansicht", sView);
+    InitFileWriteInteger(INI_CAT, "Farben", sRgb);
+    InitFileWriteInteger(INI_CAT, "Rhythmus", sPreset);
+    InitFileWriteInteger(INI_CAT, "Lautstaerke", sVol);
+    InitFileWriteInteger(INI_CAT, "Ausgabe", sOut);
+    for (i = 0; i < NTRACK; i++) {
+        key[0] = 'M'; key[1] = 'u'; key[2] = 's'; key[3] = 't';
+        key[4] = 'e'; key[5] = 'r';
+        if (i < 10) {
+            key[6] = (char) ('0' + i);
+            key[7] = 0;
+        } else {
+            key[6] = '1';
+            key[7] = (char) ('0' + i - 10);
+            key[8] = 0;
+        }
+        InitFileWriteInteger(INI_CAT, key, pattern[i]);
+    }
+    InitFileCommit();
+}
+
+/* Programmstart im Prozess-Thread: Texte festhalten,
+ * Einstellungen und Klang-Hardware vorbereiten, dann die
+ * Oberflaeche aufbauen lassen (@callsuper) und alle
+ * Bedienelemente auf die gespeicherten Werte stellen.
+ * Ohne Soundkarte wird der Menuepunkt "Soundkarte"
+ * ausgegraut und der FM-Synthesizer gewaehlt. */
+@method GProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    DisplayScheme ds;
+    byte          dc;
+    word          w;
+    Boolean       colKnown;
+
+    MemLock(OptrToHandle(@StrStart));       /* Texte fuer die ganze Laufzeit */
+    ReadSettings();
+    colKnown = !InitFileReadInteger(INI_CAT, "Farben", &w);
+    if (colKnown) sRgb = (w != 0);
+    SoundInit();
+    if (!hStream) sOut = OUT_SYNTH;
+
+    /* Erst hier baut die Oberklasse Fenster und Menues aus
+     * den @object-Beschreibungen. */
+    @callsuper();
+
+    /* Bei 16 Farben (oder weniger) gleich "16 Farben" waehlen */
+    if (!colKnown) {
+        @call GApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+        dc = (ds.DS_displayType & DT_DISP_CLASS) >> DT_DISP_CLASS_OFFSET;
+        if (dc != DC_COLOR_8 && dc != DC_GRAY_8 && dc != DC_CF_RGB) sRgb = 0;
+    }
+    /* Gespeicherte Werte in die Bedienelemente uebertragen.
+     * FALSE heisst: keine Apply-Nachricht zurueckschicken,
+     * der Zustand steht schon in den Variablen. */
+    @call GTempoValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(sTempo, FALSE);
+    @call GViewList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sView, FALSE);
+    @call GColorList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+                                    sRgb ? COL_RGB : COL_16, FALSE);
+    @call GPresetList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sPreset, FALSE);
+    @call GVolList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sVol, FALSE);
+    @call GOutList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sOut, FALSE);
+    if (!hStream) {
+        /* keine Soundkarte mit Sample-Wiedergabe */
+        @call GOutDigital::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    @send GDrum::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}
+
+/* Programmende: Sequencer anhalten, Timer stoppen, Klang-
+ * Hardware und Zeichen-Puffer freigeben, Einstellungen
+ * speichern und Texte wieder freigeben. */
+@method GProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    sRun = FALSE;
+    if (sTimerPending) {
+        TimerStop(sTimer, sTimerId);
+        sTimerPending = FALSE;
+    }
+    SoundExit();
+    FreeBuffer();
+    WriteSettings();
+    MemUnlock(OptrToHandle(@StrStart));
+    return @callsuper();
+}
+
+/* Live-Anschlag vom UI-Thread (Maus oder Tastatur). */
+@method GProcessClass, MSG_GP_HIT
+{
+    Trigger(instr, vel, 0);
+}
+
+/* Alle Klaenge eines Muster-Schritts: Bitmaske abarbeiten
+ * (Schlagzeug und Synth-Spuren), Anschlagstaerke je Spur
+ * und Schritt (VelForStep). Gepumpt wird einmal am Ende
+ * fuer den ganzen Schritt, nicht je Spur. */
+@method GProcessClass, MSG_GP_STEP
+{
+    word i;
+    deferPump = TRUE;
+    for (i = 0; i < NTRACK; i++) {
+        if (mask & (word) (1 << i)) Trigger(i, VelForStep(i, step), step);
+    }
+    deferPump = FALSE;
+    if (!UseFm()) Pump();
+}
+
+/* Alles aus: Stimmen verstummen lassen, FM stoppen, Kanal
+ * schliessen. (Beim Beenden und bei ESC im Hauptfenster.) */
+@method GProcessClass, MSG_GP_ALL_OFF
+{
+    word i;
+    for (i = 0; i < NVOICE; i++) voice[i].on = 0;
+    FmAllOff();
+    StreamOff();
+}
+
+/* Mischer-Timer: naechste Abschnitte nachschieben. */
+@method GProcessClass, MSG_GP_PUMP
+{
+    pumpPending = FALSE;
+    Pump();
+}
+
+/* Lautstaerke-Menue: neuen Wert merken, wirkt ab dem
+ * naechsten Abschnitt bzw. Anschlag. */
+@method GProcessClass, MSG_GP_SET_VOLUME
+{
+    sVol = (byte) selection;
+}
+
+/* Ausgabe-Menue: auf FM umschalten schliesst den Sample-
+ * Kanal sofort; auf Soundkarte wird er beim naechsten
+ * Anschlag bzw. Pump-Timer wieder geoeffnet. */
+@method GProcessClass, MSG_GP_SET_OUTPUT
+{
+    sOut = (byte) selection;
+    if (sOut == OUT_SYNTH) {
+        StreamOff();
+        FmAllOff();
+    } else {
+        FmAllOff();
+        if (sRun) {
+            StreamOn();
+            Pump();
+        }
+    }
+}
+
+/***********************************************************************
+ *              Inhalt: Tastatur und Fenstergroesse
+ ***********************************************************************/
+
+/* Tastatur: Nur echte Tastendruecke ohne Alt/Strg gehen als
+ * MSG_GD_KEY an die Zeichenflaeche. Umschalt-Tasten
+ * (CF_STATE_KEY) und Alt/Strg-Kombinationen (Menue-Kuerzel)
+ * bleiben bei der Oberklasse. Loslassen geht mit, damit die
+ * Zeichenflaeche Wiederholungen von ersten Druecken
+ * unterscheiden kann (Entprellung, siehe MSG_GD_KEY). */
+@method GContentClass, MSG_META_KBD_CHAR
+{
+    if (!(flags & CF_STATE_KEY) &&
+        !((flags >> 8) & (SS_LALT | SS_RALT | SS_LCTRL | SS_RCTRL))) {
+        @call GDrum::MSG_GD_KEY(character, flags, state);
+        return;
+    }
+    @callsuper();
+}
+
+/* Neue Ansichts-Groesse uebernehmen (nur sinnvolle Werte)
+ * und die Zeichenflaeche als geometrisch und bildlich
+ * ungueltig markieren, damit GEOS sie in neuer Groesse
+ * neu zeichnet. Der Doppelpuffer wird beim naechsten
+ * Zeichnen in der neuen Groesse angelegt. */
+static void
+NewSize(word w, word h)
+{
+    if (w > 40 && h > 40) {
+        W = (sword) w;
+        H = (sword) h;
+    }
+    InvalidateCache();          /* alle Masse aendern sich */
+    @call GDrum::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID | VOF_IMAGE_INVALID,
+                                     VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* Ansicht geoeffnet: Groesse merken, Oberklasse arbeiten
+ * lassen, dann Zeichenflaeche anpassen. */
+@method GContentClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    @callsuper();
+    NewSize(viewWidth, viewHeight);
+}
+
+/* Fenster groesser/kleiner (auch Maximieren/Vollbild): wie
+ * beim Oeffnen, plus volles Neuzeichnen anstossen, weil
+ * sich alle Masse geaendert haben. */
+@method GContentClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    @callsuper();
+    NewSize(viewWidth, viewHeight);
+    @send self::MSG_GD_REDRAW();
+}
+
+/* Ganzes Fenster als ungueltig markieren, damit GEOS
+ * MSG_VIS_DRAW schickt. */
+@method GContentClass, MSG_GD_REDRAW
+{
+    GStateHandle gs = @call GDrum::MSG_VIS_VUP_CREATE_GSTATE();
+
+    if (!gs) return;
+    GrInvalRect(gs, 0, 0, W + orgX, H + orgY);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *              Zeichnen
+ ***********************************************************************/
+
+/* Alle Zeichenfunktionen in einem eigenen Codesegment. */
+#pragma code_seg("DrawCode")
+
+/* Farbtabelle zu den CL_...-Namen, in derselben Reihenfolge:
+ * erste Zahl der Farbindex fuer 16-Farben-Anzeigen, danach
+ * Rot, Gruen, Blau fuer Echtfarben. */
+static const byte colTab[NCOLORS][4] = {
+    {  0, 0x1C, 0x20, 0x34 },   /* Buehne dunkel blaugrau */
+    {  8, 0x3A, 0x34, 0x30 },   /* Buehnenboden */
+    {  8, 0x55, 0x5A, 0x6E },   /* Reiter nicht gewaehlt */
+    {  7, 0xD8, 0xD4, 0xC8 },   /* Reiter gewaehlt */
+    { 15, 0xFF, 0xFF, 0xFF },   /* Reiter-Schrift */
+    {  0, 0x14, 0x14, 0x14 },   /* Schrift dunkel */
+    { 15, 0xFF, 0xFF, 0xFF },   /* weiss */
+    {  4, 0xB0, 0x1E, 0x28 },   /* Kessel rot */
+    { 12, 0xE0, 0x50, 0x58 },   /* Kessel Lichtkante */
+    { 15, 0xF6, 0xF0, 0xDC },   /* Fell cremeweiss */
+    {  0, 0x20, 0x18, 0x18 },   /* Rand/Umriss */
+    { 14, 0xE8, 0xB8, 0x38 },   /* Becken gold */
+    { 14, 0xFF, 0xE8, 0x80 },   /* Becken hell */
+    {  7, 0xB8, 0xBC, 0xC4 },   /* Staender grau */
+    {  8, 0x5E, 0x62, 0x68 },   /* Staender dunkel */
+    { 14, 0xFF, 0xF0, 0x60 },   /* Anschlag-Ring */
+    {  8, 0x2E, 0x32, 0x40 },   /* Pad-Grund */
+    {  0, 0x12, 0x14, 0x1C },   /* Pad dunkle Kante */
+    {  8, 0x30, 0x34, 0x44 },   /* Zelle aus */
+    {  7, 0x48, 0x4E, 0x66 },   /* laufende Spalte */
+    { 15, 0xF0, 0xEC, 0xE0 },   /* Beschriftung hell */
+    {  8, 0x24, 0x28, 0x38 },   /* Statuszeile */
+    {  8, 0x44, 0x4A, 0x5E },   /* Schritt-Punkt aus */
+    { 12, 0xE0, 0x40, 0x40 },   /* Bass Drum */
+    {  6, 0xF0, 0x80, 0x30 },   /* Snare */
+    { 14, 0xF0, 0xD0, 0x40 },   /* Hi-Hat */
+    { 14, 0xFF, 0xE8, 0x80 },   /* Crash */
+    {  6, 0xE0, 0xA0, 0x30 },   /* Ride */
+    { 10, 0x40, 0xC0, 0x60 },   /* Tom hoch */
+    { 11, 0x30, 0x90, 0xD0 },   /* Tom tief */
+    { 13, 0x90, 0x60, 0xD0 },   /* Standtom */
+    { 11, 0x20, 0xD0, 0xE0 },   /* Synth-Bass: Cyan */
+    { 13, 0xF0, 0x50, 0xC0 },   /* Synth-Pluck: Pink */
+    { 10, 0xA0, 0xE0, 0x30 },   /* Arpeggio: Limette */
+    {  9, 0x60, 0x80, 0xF0 }    /* Synth-Pad: Blau */
+};
+
+/* Fuell-/Schrift-/Linienfarbe auf die logische Farbe c
+ * setzen: als RGB bei Echtfarben, sonst als 16-Farben-Index.
+ * Wirkt auf curGs, den laufenden Zeichenkontext. */
+static void
+GArea(byte c)
+{
+    if (sRgb) GrSetAreaColor(curGs, CF_RGB, colTab[c][1], colTab[c][2], colTab[c][3]);
+    else GrSetAreaColor(curGs, CF_INDEX, colTab[c][0], 0, 0);
+}
+static void
+GText(byte c)
+{
+    if (sRgb) GrSetTextColor(curGs, CF_RGB, colTab[c][1], colTab[c][2], colTab[c][3]);
+    else GrSetTextColor(curGs, CF_INDEX, colTab[c][0], 0, 0);
+}
+static void
+GLine(byte c)
+{
+    if (sRgb) GrSetLineColor(curGs, CF_RGB, colTab[c][1], colTab[c][2], colTab[c][3]);
+    else GrSetLineColor(curGs, CF_INDEX, colTab[c][0], 0, 0);
+}
+
+/* Schrift einstellen (Version 1.1): die Systemschriftarten,
+ * die Johannes genannt hat, statt URW Sans (Rollen und
+ * vorhandene Groessen siehe glogic.goh). Eingefaerbt wird
+ * wie bisher ueber GText(), das ist von der Schrift
+ * unabhaengig. Die Wunschgroesse wird auf eine Groesse
+ * gerundet, die es in der Bitmapschrift wirklich gibt
+ * (SnapFontSize) - scharf und schnell, statt bei jeder
+ * Fensterhoehe eine Outline-Schrift neu zu rechnen.
+ * Fehlt eine Schriftdatei, nimmt GEOS selbst eine
+ * vorhandene Schrift als Rueckfall.
+ *   Berkeley   (FONTROLE_TEXT)   Fusszeile
+ *   Esquire    (FONTROLE_LABEL)  Reiter, Pad-Namen
+ *   Bison      (FONTROLE_NUMBER) Instrumentennamen, Zahlen
+ *   University (FONTROLE_TITLE)  Schriftzug, Programmname */
+static void
+FontRole(word role, word size, Boolean bold)
+{
+    FontID id = FID_BERKELEY;
+    if (role == FONTROLE_LABEL) id = FID_ESQUIRE;
+    else if (role == FONTROLE_NUMBER) id = FID_BISON;
+    else if (role == FONTROLE_TITLE) id = FID_UNIVERSITY;
+    GrSetFont(curGs, id, MakeWWFixed(SnapFontSize(role, size)));
+    if (bold) GrSetTextStyle(curGs, TS_BOLD, 0);
+    else GrSetTextStyle(curGs, 0, TS_BOLD);
+}
+static void FontText(word size, Boolean bold)
+    { FontRole(FONTROLE_TEXT, size, bold); }
+static void FontLbl(word size, Boolean bold)
+    { FontRole(FONTROLE_LABEL, size, bold); }
+static void FontNum(word size, Boolean bold)
+    { FontRole(FONTROLE_NUMBER, size, bold); }
+static void FontTitle(word size, Boolean bold)
+    { FontRole(FONTROLE_TITLE, size, bold); }
+
+/* Schriftgroessen proportional zur Fensterhoehe, mit
+ * Grenzen, damit sie klein lesbar und gross nicht riesig
+ * werden. Gerundet wird erst in FontRole. */
+static word
+FontLabel(void) { return (word) ClampS(H / 24, 9, 14); }
+static word
+FontSmall(void) { return (word) ClampS(H / 28, 9, 12); }
+static word
+FontBig(void)   { return (word) ClampS(H / 16, 12, 24); }
+
+/* Leuchtet die Spur gerade sichtbar? Beim Malen der
+ * ruhenden Szene in den Cache (paintStatic) nie - das
+ * Leuchten kommt danach als Ueberlagerung auf den
+ * Bildschirm. Beim direkten Zeichnen ohne Cache wie in
+ * Version 1.0 immer, wenn flash laeuft. */
+static Boolean
+FlashOn(word instr)
+{
+    return !paintStatic && flash[instr] > 0;
+}
+
+/* Ist s der laufende Schritt (sichtbar)? In der ruhenden
+ * Szene gibt es keinen laufenden Schritt, die Markierung
+ * ist eine Ueberlagerung. */
+static Boolean
+CurStep(word s)
+{
+    return !paintStatic && sRun && s == sStep;
+}
+
+/* Zahl v ohne Vorzeichen als Dezimaltext nach buf schreiben
+ * (mindestens 6 Zeichen Platz) und Stellenzahl zurueckgeben. */
+static word
+UtoA(word v, char *buf)
+{
+    char t[6];
+    word n = 0, i;
+    do {
+        t[n++] = (char) ('0' + v % 10);
+        v /= 10;
+    } while (v);
+    for (i = 0; i < n; i++) buf[i] = t[n - 1 - i];
+    buf[n] = 0;
+    return n;
+}
+
+/* Text waagerecht um cx zentriert zeichnen; y ist Oberkante.
+ * Schrift und Farbe vorher einstellen. */
+static void
+TextCentered(sword cx, sword y, const char *s, word len)
+{
+    word w = GrTextWidth(curGs, s, len);
+    GrDrawText(curGs, cx - (sword) (w / 2), y, s, len);
+}
+
+/* Wie TextCentered, aber mit bekannter Breite: Die
+ * Instrumenten-Beschriftungen werden beim Malen der
+ * ruhenden Szene einmal gemessen und dann wiederverwendet,
+ * statt bei jedem Anschlag neu zu messen. */
+static void
+TextCenteredW(sword cx, sword y, const char *s, word len, word w)
+{
+    GrDrawText(curGs, cx - (sword) (w / 2), y, s, len);
+}
+
+/* n-tes Feld aus einer durch senkrechte Striche getrennten
+ * Zeichenkette, als Zeiger und Laenge (ohne Kopie). */
+static const char *
+Field(const char *s, word n, word *len)
+{
+    while (n && *s) {
+        if (*s++ == '|') n--;
+    }
+    *len = 0;
+    while (s[*len] && s[*len] != '|') (*len)++;
+    return s;
+}
+
+/* Name eines Instruments / Rhythmus / einer Ansicht als
+ * Zeiger und Laenge aus den StringsUI-Texten. */
+static const char *
+InstrName(word i, word *len) { return Field(STR(@StrInstrNames), i, len); }
+static const char *
+PresetName(word *len) { return Field(STR(@StrPresetNames), sPreset, len); }
+static const char *
+ViewName(word v, word *len) { return Field(STR(@StrViewNames), v, len); }
+
+/* Ellipse mit Mittelpunkt und Halbachsen fuellen bzw.
+ * umranden. */
+static void
+FillEllipseC(sword cx, sword cy, sword rx, sword ry)
+{
+    GrFillEllipse(curGs, cx - rx, cy - ry, cx + rx, cy + ry);
+}
+static void
+DrawEllipseC(sword cx, sword cy, sword rx, sword ry)
+{
+    GrDrawEllipse(curGs, cx - rx, cy - ry, cx + rx, cy + ry);
+}
+
+/* Linie mit Breite w (mindestens 1) in Farbe c zeichnen und
+ * die Linienbreite danach auf 1 zuruecksetzen. */
+static void
+LineW(sword x0, sword y0, sword x1, sword y1, sword w, byte c)
+{
+    if (w < 1) w = 1;
+    GrSetLineWidth(curGs, MakeWWFixed(w));
+    GLine(c);
+    GrDrawLine(curGs, x0, y0, x1, y1);
+    GrSetLineWidth(curGs, MakeWWFixed(1));
+}
+
+/* Reiter, Statuszeile und Schritt-Punkte im zweiten
+ * Segment (Segmentgroessen ausgleichen). */
+#pragma code_seg("DrawCode2")
+
+/* ---------- Reiterleiste und Statuszeile ---------- */
+
+/* Reiterleiste oben: drei Reiter (Schlagzeug, Pads,
+ * Sequencer), der gewaehlte hell und mit dem Inhalt
+ * verbunden, rechts der Programmname. Die Reiter sind
+ * anklickbar (TabAt in glogic.goh). */
+static void
+PaintTabs(void)
+{
+    word v, len;
+    const char *p;
+    sword l, t, r, b;
+
+    GArea(CL_BG);
+    GrFillRect(curGs, 0, 0, W, TabH(H));
+    for (v = 0; v < 3; v++) {
+        TabRect(v, W, H, &l, &t, &r, &b);
+        GArea(v == sView ? CL_TABSEL : CL_TAB);
+        GrFillRoundRect(curGs, l, t, r, b + 4, 4);
+        FontLbl((word) ClampS(TabH(H) * 55 / 100, 10, 17), v == sView);
+        GText(v == sView ? CL_INK : CL_TABTEXT);
+        p = ViewName(v, &len);
+        TextCentered((l + r) / 2, t + (TabH(H) - (sword) FontLabel()) / 3,
+                     p, len);
+    }
+    /* Programmname rechts, nur wenn Platz ist */
+    if (W > 420) {
+        FontTitle(FontBig(), TRUE);
+        GText(CL_LABEL);
+        GrDrawText(curGs, W - 8 - (sword) GrTextWidth(curGs, "GeoDrum", 7),
+                   2, "GeoDrum", 7);
+    }
+}
+
+/* Statuszeile unten: links Rhythmus und Tempo, in der Mitte
+ * der laufende Schritt (nur im Lauf), rechts der Bedien-
+ * Hinweis der Ansicht (nur wenn er passt). */
+static void
+PaintHint(void)
+{
+    sword y = H - HintH(H);
+    word len, n;
+    const char *p;
+    char buf[32];
+    word i = 0;
+
+    GArea(CL_HINTBG);
+    GrFillRect(curGs, 0, y, W, H);
+    FontText(FontSmall(), FALSE);
+    GText(CL_LABEL);
+    /* "Rock - 120 BPM" zusammensetzen */
+    p = PresetName(&len);
+    for (n = 0; n < len && i < 14; n++) buf[i++] = p[n];
+    buf[i++] = ' '; buf[i++] = '-'; buf[i++] = ' ';
+    i += UtoA(sTempo, buf + i);
+    buf[i++] = ' ';
+    p = STR(@StrBpm);
+    for (n = 0; p[n] && i < 31; n++) buf[i++] = p[n];
+    buf[i] = 0;
+    GrDrawText(curGs, 8, y + 2, buf, i);
+    /* Schritt-Anzeige nur als Ueberlagerung/direkt, nicht in
+     * der ruhenden Szene (sie aendert sich je Schritt). */
+    if (!paintStatic && sRun) {
+        i = 0;
+        p = STR(@StrSchritt);
+        for (n = 0; p[n]; n++) buf[i++] = p[n];
+        buf[i++] = ' ';
+        i += UtoA(sStep + 1, buf + i);
+        buf[i++] = '/';
+        i += UtoA(NSTEPS, buf + i);
+        buf[i] = 0;
+        TextCentered(W / 2, y + 2, buf, i);
+    }
+    /* Bedien-Hinweis rechts, wenn die Flaeche breit genug ist */
+    if (W >= 620) {
+        const char *hint = (sView == VIEW_KIT) ? STR(@StrHintKit)
+                         : (sView == VIEW_PADS) ? STR(@StrHintPads)
+                                                : STR(@StrHintSeq);
+        word hw = GrTextWidth(curGs, hint, strlen(hint));
+        GrDrawText(curGs, W - 8 - (sword) hw, y + 2, hint, strlen(hint));
+    }
+}
+
+/* Schritt-Anzeige ueber Pads und Sequencer: 16 Punkte, der
+ * laufende hell und groesser, Viertel betont. Beim
+ * Sequencer stehen stattdessen die Schrittnummern ueber
+ * den Zellen (PaintSeq). */
+static void
+PaintStepDots(void)
+{
+    sword top = ContentTop(H);
+    sword cy = top + StepBarH(H) / 2;
+    sword r = ClampS(StepBarH(H) / 5, 3, 6);
+    word s;
+
+    for (s = 0; s < NSTEPS; s++) {
+        sword cx = W / 2 + ((sword) s - 8) * (r * 3) + r;
+        Boolean cur = CurStep(s);
+        GArea(cur ? CL_FLASH : ((s & 3) == 0 ? CL_LABEL : CL_STEPOFF));
+        FillEllipseC(cx, cy, cur ? r + 2 : r, cur ? r + 2 : r);
+    }
+}
+
+#pragma code_seg("DrawCode")
+
+/* ---------- Schlagzeug-Ansicht ---------- */
+
+/* Einheitskreis, 16 Punkte, cos/sin mal 1024 - fuer die
+ * geneigten Becken (Polygon statt achsenparalleler Ellipse). */
+static const sword circX[16] = {
+    1024, 946, 724, 392, 0, -392, -724, -946,
+    -1024, -946, -724, -392, 0, 392, 724, 946
+};
+static const sword circY[16] = {
+    0, 392, 724, 946, 1024, 946, 724, 392,
+    0, -392, -724, -946, -1024, -946, -724, -392
+};
+
+/* Geneigte Ellipse (Becken) als Polygon fuellen und
+ * umranden. ca/sa sind cos/sin des Neigungswinkels mal 1024.
+ * Punkt auf der Ellipse (rx*cos t, ry*sin t), dann um den
+ * Neigungswinkel gedreht; sdword gegen Ueberlauf. */
+static void
+TiltEllipse(sword cx, sword cy, sword rx, sword ry,
+            sword ca, sword sa, byte fill, byte edge)
+{
+    Point pts[16];
+    word i;
+    for (i = 0; i < 16; i++) {
+        sdword ex = (sdword) rx * circX[i];
+        sdword ey = (sdword) ry * circY[i];
+        pts[i].P_x = cx + (sword) ((ex * ca - ey * sa) / 1048576L);
+        pts[i].P_y = cy + (sword) ((ex * sa + ey * ca) / 1048576L);
+    }
+    GArea(fill);
+    GrFillPolygon(curGs, ODD_EVEN, pts, 16);
+    GLine(edge);
+    GrDrawPolygon(curGs, pts, 16);
+}
+
+/* Anschlag-Ring um ein Instrument: waechst und verblasst
+ * (Farbe wechselt) mit abnehmendem flash-Wert. age 0 ist
+ * der frischeste Anschlag. */
+static void
+FlashRing(sword cx, sword cy, sword rx, sword ry, byte fl)
+{
+    sword age = FLASH_TICKS - fl;
+    sword grow = age * ClampS(W / 90, 2, 6);
+    GrSetLineWidth(curGs, MakeWWFixed(ClampS(W / 160, 2, 4)));
+    GLine(age < 4 ? CL_FLASH : CL_CYMBHI);
+    DrawEllipseC(cx, cy, rx + grow, ry + grow / 2);
+    GrSetLineWidth(curGs, MakeWWFixed(1));
+}
+
+/* Beschriftung eines Instruments mit Taste, z. B. "Crash (Q)",
+ * hell mit dunklem Schatten, damit sie auf Buehne und Fell
+ * lesbar bleibt. */
+/* Gemessene Breiten der Instrumenten-Beschriftungen fuer
+ * die aktuelle Fensterhoehe (Schriftgroesse haengt daran).
+ * Beim Malen der ruhenden Szene gefuellt, bei der
+ * Anschlag-Ueberlagerung wiederverwendet. */
+static word  kitLabelW[NINSTR];
+static sword kitLabelWH;
+
+static void
+KitLabel(word instr, sword cx, sword y)
+{
+    word len, n, w;
+    const char *p = InstrName(instr, &len);
+    char buf[24];
+    word i = 0;
+
+    for (n = 0; n < len && i < 18; n++) buf[i++] = p[n];
+    buf[i++] = ' '; buf[i++] = '(';
+    buf[i++] = (char) (instrKey[instr] - 'a' + 'A');
+    buf[i++] = ')';
+    buf[i] = 0;
+    /* Instrumentennamen in Bison (Systemschrift, feste
+     * Breite, gut lesbar), eingefaerbt wie bisher. */
+    /* Nicht fett beim Leuchten: Die Ueberlagerung muss die
+     * ruhende Beschriftung genau decken, nur die Farbe
+     * wechselt - fette Schrift gaebe Geisterbilder. */
+    FontNum(FontLabel(), FALSE);
+    if (paintStatic || kitLabelWH != H || !kitLabelW[instr]) {
+        kitLabelW[instr] = GrTextWidth(curGs, buf, i);
+        kitLabelWH = H;
+    }
+    w = kitLabelW[instr];
+    GText(CL_RIM);
+    TextCenteredW(cx + 1, y + 1, buf, i, w);
+    GText(FlashOn(instr) ? CL_FLASH : CL_LABEL);
+    TextCenteredW(cx, y, buf, i, w);
+}
+
+/* Wo die Beschriftung eines Instruments steht (Mitte und
+ * Oberkante): Becken darueber, Toms auf dem Kessel,
+ * Standtom und Snare darunter. Eine Stelle fuer ruhende
+ * Szene und Anschlag-Ueberlagerung. Die Bass Drum hat ihre
+ * Beschriftung im Fell (PaintBassLabel). */
+static void
+KitLabelPos(word instr, sword *cx, sword *y)
+{
+    sword cy, rx, ry;
+    KitGeom(instr, W, H, cx, &cy, &rx, &ry);
+    if (instr == IN_CRASH || instr == IN_RIDE || instr == IN_HIHAT)
+        *y = cy - ry - (sword) FontLabel() - 4;
+    else if (instr == IN_TOMHOCH || instr == IN_TOMTIEF)
+        *y = cy + ry / 3;
+    else
+        *y = cy + ry + 3;
+}
+
+/* Ein Becken (Crash, Ride oder Hi-Hat) mit Staender bis zum
+ * Boden. Die Hi-Hat bekommt ein zweites Becken darunter.
+ * Neigung: Crash nach links, Ride nach rechts geneigt,
+ * Hi-Hat waagerecht (ca/sa mal 1024). */
+static void
+PaintCymbal(word instr, sword floorY)
+{
+    sword cx, cy, rx, ry, wdt;
+    sword ca = 1024, sa = 0;
+
+    KitGeom(instr, W, H, &cx, &cy, &rx, &ry);
+    wdt = ClampS(W / 170, 2, 4);
+    /* Staender mit Dreifuss */
+    LineW(cx, cy, cx, floorY, wdt, CL_HARD);
+    LineW(cx, floorY - ry, cx - rx / 3, floorY, wdt, CL_HARDD);
+    LineW(cx, floorY - ry, cx + rx / 3, floorY, wdt, CL_HARDD);
+    if (instr == IN_CRASH) { ca = 1004; sa = -200; }
+    if (instr == IN_RIDE)  { ca = 1004; sa = 200; }
+    if (instr == IN_HIHAT) {
+        /* unteres Becken, etwas dunkler, dann oberes */
+        TiltEllipse(cx, cy + ry / 3, rx, ry * 2 / 3, ca, sa,
+                    CL_CYMB, CL_RIM);
+        TiltEllipse(cx, cy - ry / 4, rx, ry * 2 / 3, ca, sa,
+                    FlashOn(instr) ? CL_CYMBHI : CL_CYMB, CL_RIM);
+    } else {
+        TiltEllipse(cx, cy, rx, ry, ca, sa,
+                    FlashOn(instr) ? CL_CYMBHI : CL_CYMB, CL_RIM);
+        /* Kuppe in der Mitte und Rillen als innere Ellipsen */
+        GArea(CL_CYMBHI);
+        FillEllipseC(cx, cy, rx / 4, ry / 2);
+        GLine(CL_RIM);
+        DrawEllipseC(cx, cy, rx * 2 / 3, ry * 2 / 3);
+        DrawEllipseC(cx, cy, rx / 4, ry / 2);
+    }
+    if (FlashOn(instr)) FlashRing(cx, cy, rx, ry, flash[instr]);
+}
+
+/* Ein Kessel (Snare, Tom, Standtom) als Zylinder: Koerper
+ * mit Lichtkante, oben das Fell als Ellipse, Spannreifen
+ * und Stimmschrauben. Die Geometrie (KitGeom) beschreibt
+ * den ganzen Kessel; das Fell sitzt an seiner Oberkante. */
+static void
+PaintDrum(word instr)
+{
+    sword cx, cy, rx, ry, topY, headRy, wdt;
+    byte shell = (instr == IN_SNARE) ? CL_HARD : CL_SHELL;
+    byte shellHi = (instr == IN_SNARE) ? CL_WHITE : CL_SHELLHI;
+    word i;
+
+    KitGeom(instr, W, H, &cx, &cy, &rx, &ry);
+    headRy = ry / 3;
+    if (headRy < 5) headRy = 5;
+    topY = cy - ry + headRy;
+    wdt = ClampS(W / 200, 1, 3);
+    /* Koerper */
+    GArea(shell);
+    GrFillRect(curGs, cx - rx, topY, cx + rx, cy + ry - headRy / 2);
+    FillEllipseC(cx, cy + ry - headRy / 2, rx, headRy / 2);
+    /* Lichtkante links, Schatten rechts */
+    GArea(shellHi);
+    GrFillRect(curGs, cx - rx + rx / 5, topY + 2,
+               cx - rx + rx / 5 + ClampS(rx / 6, 2, 8), cy + ry - headRy);
+    GArea(CL_RIM);
+    GrFillRect(curGs, cx + rx - ClampS(rx / 8, 2, 6), topY + 2,
+               cx + rx, cy + ry - headRy);
+    /* Fell oben, beim Anschlag hell leuchtend */
+    GArea(FlashOn(instr) ? CL_FLASH : CL_HEAD);
+    FillEllipseC(cx, topY, rx, headRy);
+    GLine(CL_RIM);
+    DrawEllipseC(cx, topY, rx, headRy);
+    /* Stimmschrauben am Spannreifen */
+    GArea(CL_HARDD);
+    for (i = 0; i < 5; i++) {
+        sword lx = cx - rx + (sword) i * (2 * rx) / 4;
+        GrFillRect(curGs, lx - wdt, topY + headRy / 2,
+                   lx + wdt, topY + headRy / 2 + ClampS(ry / 5, 3, 9));
+    }
+    if (FlashOn(instr)) FlashRing(cx, cy, rx, ry, flash[instr]);
+}
+
+/* Die Bass Drum von vorn: grosser roter Kessel, creme-
+ * weisses Fell, schwarzes Schallloch, Schriftzug und
+ * Fussmaschine als Andeutung unten. */
+static void
+PaintBass(void)
+{
+    sword cx, cy, rx, ry;
+
+    KitGeom(IN_BASS, W, H, &cx, &cy, &rx, &ry);
+    GArea(CL_SHELL);
+    FillEllipseC(cx, cy, rx, ry);
+    GArea(FlashOn(IN_BASS) ? CL_FLASH : CL_HEAD);
+    FillEllipseC(cx, cy, rx * 86 / 100, ry * 86 / 100);
+    GLine(CL_RIM);
+    DrawEllipseC(cx, cy, rx, ry);
+    DrawEllipseC(cx, cy, rx * 86 / 100, ry * 86 / 100);
+    /* Schallloch rechts unten im Fell */
+    GArea(CL_RIM);
+    FillEllipseC(cx + rx / 2, cy + ry / 2, rx / 7, ry / 7);
+    /* Schriftzug in University (Systemschrift) */
+    FontTitle((word) ClampS(ry / 3, 10, 26), TRUE);
+    GText(CL_SHELL);
+    TextCentered(cx, cy - ry / 4, "GeoDrum", 7);
+    /* Fussmaschine: Pedal und Schlaegel unten in der Mitte */
+    LineW(cx, cy + ry, cx, cy + ry + ClampS(ry / 5, 4, 12),
+          ClampS(W / 170, 2, 4), CL_HARDD);
+    if (FlashOn(IN_BASS)) FlashRing(cx, cy, rx, ry, flash[IN_BASS]);
+}
+
+/* Beschriftung der Bass Drum unten im hellen Fell, dunkel
+ * statt hell - unter dem Kessel waere kein Platz mehr.
+ * Eigene Funktion, weil die Anschlag-Ueberlagerung sie in
+ * Leuchtfarbe noch einmal zeichnet. */
+static void
+PaintBassLabel(void)
+{
+    sword cx, cy, rx, ry;
+    word len, n;
+    const char *p = InstrName(IN_BASS, &len);
+    char buf[24];
+    word i = 0;
+
+    KitGeom(IN_BASS, W, H, &cx, &cy, &rx, &ry);
+    for (n = 0; n < len && i < 18; n++) buf[i++] = p[n];
+    buf[i++] = ' '; buf[i++] = '(';
+    buf[i++] = (char) (instrKey[IN_BASS] - 'a' + 'A');
+    buf[i++] = ')';
+    buf[i] = 0;
+    FontNum(FontLabel(), FALSE);
+    GText(FlashOn(IN_BASS) ? CL_SHELLHI : CL_SHELL);
+    TextCentered(cx - rx / 8, cy + ry / 2, buf, i);
+}
+
+/* Gesamte Schlagzeug-Ansicht: Buehne mit Boden und Schatten,
+ * dann in Maler-Reihenfolge (hinten nach vorn) Becken,
+ * Bass Drum, Toms, Standtom, Snare und alle Beschriftungen.
+ * Die Schritt-Anzeige oben zeigt den laufenden Schritt,
+ * damit man zum Muster spielen kann. */
+static void
+PaintKit(void)
+{
+    sword top = ContentTop(H);
+    sword floorY = H - HintH(H) - ContentH(H) / 14;
+    sword cx, cy, rx, ry;
+
+    /* Buehne: dunkler Hintergrund, Bodenstreifen, Schatten */
+    GArea(CL_BG);
+    GrFillRect(curGs, 0, top, W, H - HintH(H));
+    GArea(CL_FLOOR);
+    GrFillRect(curGs, 0, floorY, W, H - HintH(H));
+    GLine(CL_HARDD);
+    GrDrawLine(curGs, 0, floorY, W, floorY);
+    GArea(CL_RIM);
+    FillEllipseC(W / 2, floorY + ContentH(H) / 28,
+                 (sword) ((sdword) W * 42 / 100), ContentH(H) / 16);
+
+    PaintCymbal(IN_CRASH, floorY);
+    PaintCymbal(IN_RIDE, floorY);
+    PaintCymbal(IN_HIHAT, floorY);
+    PaintBass();
+    PaintDrum(IN_TOMHOCH);
+    PaintDrum(IN_TOMTIEF);
+    PaintDrum(IN_STAND);
+    /* Snare-Staender, dann Snare vorn links */
+    KitGeom(IN_SNARE, W, H, &cx, &cy, &rx, &ry);
+    LineW(cx, cy + ry / 2, cx - rx / 2, floorY, ClampS(W / 170, 2, 4), CL_HARD);
+    LineW(cx, cy + ry / 2, cx + rx / 2, floorY, ClampS(W / 170, 2, 4), CL_HARD);
+    PaintDrum(IN_SNARE);
+
+    /* Beschriftungen an ihren Plaetzen (KitLabelPos) */
+    {
+        word i;
+        for (i = 0; i < NINSTR; i++) {
+            if (i == IN_BASS) continue;
+            KitLabelPos(i, &cx, &ry);
+            KitLabel(i, cx, ry);
+        }
+    }
+    PaintBassLabel();
+
+    if (sRun) PaintStepDots();
+}
+
+/* Pads- und Sequencer-Zeichnung in einem zweiten Segment,
+ * damit kein Codesegment zu gross wird (Glue-Warnung). */
+#pragma code_seg("DrawCode2")
+
+/* ---------- Pads-Ansicht ---------- */
+
+/* Kleines Instrumenten-Zeichen auf einem Pad: Becken als
+ * flache Ellipse, Kessel als Kreis mit Fell, Bass Drum
+ * gross mit Schallloch - so erkennt man das Pad auch ohne
+ * Beschriftung. */
+static void
+PadGlyph(word instr, sword cx, sword cy, sword r)
+{
+    if (instr == IN_CRASH || instr == IN_RIDE || instr == IN_HIHAT) {
+        GArea(CL_CYMB);
+        FillEllipseC(cx, cy, r, r / 3);
+        GLine(CL_RIM);
+        DrawEllipseC(cx, cy, r, r / 3);
+        GArea(CL_CYMBHI);
+        FillEllipseC(cx, cy, r / 4, r / 6);
+    } else {
+        GArea(instr == IN_SNARE ? CL_HARD : CL_SHELL);
+        FillEllipseC(cx, cy, r * 3 / 4, r * 3 / 4);
+        GArea(CL_HEAD);
+        FillEllipseC(cx, cy, r * 3 / 5, r * 3 / 5);
+        GLine(CL_RIM);
+        DrawEllipseC(cx, cy, r * 3 / 4, r * 3 / 4);
+        if (instr == IN_BASS) {
+            GArea(CL_RIM);
+            FillEllipseC(cx + r / 3, cy + r / 3, r / 6, r / 6);
+        }
+    }
+}
+
+/* Ein einzelnes Pad zeichnen (Position pos, siehe
+ * padOrder): Koerper mit dunkler Unterkante, Farbstrich,
+ * Zeichen, Name in Esquire und Taste in Bison. Eigene
+ * Funktion, weil die Anschlag-Ueberlagerung nur dieses
+ * eine Pad in Leuchtfarbe neu zeichnet statt aller acht. */
+static void
+PaintPad(word pos)
+{
+    word instr = padOrder[pos];
+    word len;
+    const char *p;
+    char key[2];
+    sword l, t, r, b, pw, ph, rad;
+
+    PadRect(pos, W, H, &l, &t, &r, &b);
+    pw = r - l;
+    ph = b - t;
+    rad = ClampS(pw / 12, 4, 12);
+    /* Pad-Koerper mit dunkler Unterkante (Tiefenwirkung) */
+    GArea(CL_PADD);
+    GrFillRoundRect(curGs, l, t + 3, r, b, rad);
+    GArea(FlashOn(instr) ? (byte) (CL_INST0 + instr) : CL_PAD);
+    GrFillRoundRect(curGs, l, t, r, b - 3, rad);
+    GLine(CL_RIM);
+    GrDrawRoundRect(curGs, l, t, r, b - 3, rad);
+    /* Farbstrich oben in der Erkennungsfarbe */
+    GArea((byte) (CL_INST0 + instr));
+    GrFillRect(curGs, l + rad, t + 3, r - rad,
+               t + 3 + ClampS(ph / 16, 3, 7));
+    PadGlyph(instr, (l + r) / 2, t + ph * 38 / 100,
+             ClampS(pw / 5, 10, 34));
+    /* Name und Taste, Systemschriften eingefaerbt */
+    FontLbl(FontBig(), TRUE);
+    GText(FlashOn(instr) ? CL_INK : CL_LABEL);
+    p = InstrName(instr, &len);
+    TextCentered((l + r) / 2, b - ph / 3, p, len);
+    key[0] = (char) (instrKey[instr] - 'a' + 'A');
+    key[1] = 0;
+    FontNum(FontLabel(), TRUE);
+    GText(FlashOn(instr) ? CL_INK : CL_CYMBHI);
+    GrDrawText(curGs, l + 6, t + 6 + ClampS(ph / 16, 3, 7), key, 1);
+}
+
+/* Gesamte Pads-Ansicht: Schritt-Anzeige oben, darunter
+ * acht Pads in zwei Reihen. Beim Anschlag leuchtet das Pad
+ * in der Erkennungsfarbe des Instruments auf. */
+static void
+PaintPads(void)
+{
+    word pos;
+
+    GArea(CL_BG);
+    GrFillRect(curGs, 0, ContentTop(H), W, H - HintH(H));
+    PaintStepDots();
+    for (pos = 0; pos < NINSTR; pos++) PaintPad(pos);
+}
+
+/* Sequencer-Zeilen und -Zellen im DrawCode-Segment
+ * (Segmentgroessen ausgleichen). */
+#pragma code_seg("DrawCode")
+
+/* ---------- Sequencer-Ansicht ---------- */
+
+/* Beschriftung einer Sequencer-Zeile links: Farbpunkt und
+ * Name in Bison, beim Anschlag der Spur in Leuchtfarbe.
+ * Die vier Synth-Zeilen stehen unten, durch eine Linie von
+ * den Schlagzeug-Zeilen getrennt (PaintSeq). */
+static void
+PaintSeqLabel(word row)
+{
+    sword x0, y0, cw, chh, ry;
+    word instr = seqRowInstr[row];
+    word len;
+    const char *p;
+
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+    ry = y0 + (sword) row * chh;
+    GArea((byte) (CL_INST0 + instr));
+    FillEllipseC(10, ry + chh / 2, ClampS(chh / 5, 3, 6),
+                 ClampS(chh / 5, 3, 6));
+    /* Bei zwoelf Zeilen ist die Zeilenhoehe kleiner als in
+     * 1.0; die Schrift folgt ihr, damit Namen auch im
+     * kleinen Fenster in ihre Zeile und ihre Spalte passen
+     * (Bison ist breit: "Synth-Pluck" braucht bei 9 Punkt
+     * rund 66 Punkte, die Spalte gibt das her). */
+    {
+        word fs = (W < 560) ? 9 : (word) ClampS(chh - 4, 9, 14);
+        FontNum(fs, FALSE);   /* Leuchten nur in Farbe, nicht fett */
+        GText(FlashOn(instr) ? CL_FLASH : CL_LABEL);
+        p = InstrName(instr, &len);
+        GrDrawText(curGs, 20, ry + (chh - (sword) fs) / 2 - 1, p, len);
+    }
+}
+
+/* Eine Rasterzelle zeichnen. cur = laufende Spalte (nur als
+ * Ueberlagerung oder beim direkten Zeichnen, nie in der
+ * ruhenden Szene). Eigene Funktion fuer drei Faelle:
+ * ruhende Szene, Schritt-Spalten-Ueberlagerung und das
+ * Malen einer einzelnen Zelle mit der Maus. */
+static void
+PaintSeqCell(word row, word step)
+{
+    sword x0, y0, cw, chh, ry, gap, cx;
+    word instr = seqRowInstr[row];
+    Boolean on = (pattern[instr] & (word) (1 << step)) != 0;
+    Boolean cur = CurStep(step);
+
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+    ry = y0 + (sword) row * chh;
+    gap = ClampS(chh / 8, 2, 5);
+    cx = SeqCellX(x0, cw, step);
+    if (cur) {
+        GArea(CL_CURCOL);
+        GrFillRect(curGs, cx - 1, ry, cx + cw - gap + 1, ry + chh);
+    } else if (paintStatic) {
+        /* Hintergrund der Zelle frisch machen, damit beim
+         * Malen keine alte Spalten-Markierung stehen bleibt */
+        GArea(CL_BG);
+        GrFillRect(curGs, cx - 1, ry, cx + cw - gap + 1, ry + chh);
+    }
+    GArea(on ? (byte) (CL_INST0 + instr) : CL_CELLOFF);
+    GrFillRoundRect(curGs, cx, ry + gap, cx + cw - gap,
+                    ry + chh - gap, ClampS(cw / 6, 2, 5));
+    if (on && cur) {
+        GLine(CL_WHITE);
+        GrDrawRoundRect(curGs, cx, ry + gap, cx + cw - gap,
+                        ry + chh - gap, ClampS(cw / 6, 2, 5));
+    }
+}
+
+/* Gesamte Sequencer-Ansicht: Schrittnummern oben, links die
+ * Spuren-Namen mit Farbpunkt, daneben das Raster
+ * 12 Zeilen x 16 Schritte (acht Schlagzeug, darunter vier
+ * Synthesizer). Eingeschaltete Schritte leuchten in der
+ * Erkennungsfarbe, die laufende Spalte ist hervorgehoben,
+ * Vierergruppen sind durch Luecken getrennt. Ein Klick
+ * schaltet einen Schritt um, Ziehen malt. */
+static void
+PaintSeq(void)
+{
+    sword x0, y0, cw, chh;
+    word s, row;
+    char buf[4];
+
+    GArea(CL_BG);
+    GrFillRect(curGs, 0, ContentTop(H), W, H - HintH(H));
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+
+    /* Schrittnummern ueber dem Raster in Bison (alle, wenn
+     * Platz ist, sonst nur die Viertel 1, 5, 9, 13; die
+     * laufende Nummer kommt als Ueberlagerung dazu) */
+    FontNum(FontSmall(), FALSE);
+    for (s = 0; s < NSTEPS; s++) {
+        sword cx = SeqCellX(x0, cw, s) + cw / 2;
+        Boolean cur = CurStep(s);
+        if (cw < 16 && (s & 3) != 0 && !cur) continue;
+        GText(cur ? CL_FLASH : ((s & 3) == 0 ? CL_LABEL : CL_STEPOFF));
+        TextCentered(cx, ContentTop(H) + 2, buf, UtoA(s + 1, buf));
+    }
+
+    for (row = 0; row < NTRACK; row++) {
+        /* Trennlinie ueber den Synth-Zeilen */
+        if (row == NINSTR) {
+            GLine(CL_HARDD);
+            GrDrawLine(curGs, 4, y0 + (sword) row * chh - 1,
+                       W - 6, y0 + (sword) row * chh - 1);
+        }
+        PaintSeqLabel(row);
+        for (s = 0; s < NSTEPS; s++) PaintSeqCell(row, s);
+    }
+}
+
+/* Die gerade gewaehlte Ansicht komplett zeichnen, mit
+ * Reiterleiste und Statuszeile. Setzt voraus, dass curGs
+ * gueltig ist und flaechenbezogene Koordinaten gelten. */
+static void
+PaintAll(void)
+{
+    if (sView == VIEW_KIT) PaintKit();
+    else if (sView == VIEW_PADS) PaintPads();
+    else PaintSeq();
+    PaintTabs();
+    PaintHint();
+}
+
+/* ---------- Bild-Cache und Ueberlagerungen (1.1) ---------- */
+
+/* So wird ab Version 1.1 gezeichnet, damit nichts holpert:
+ * 1. Die ruhende Szene (ohne Leuchten, ohne laufenden
+ *    Schritt) steht einmal in der HugeBitmap, dem Cache.
+ *    Neu gemalt wird sie nur bei Ansicht, Fenstergroesse,
+ *    Farben, Muster oder Start/Stopp (InvalidateCache).
+ * 2. Alles Bewegte - Anschlag-Leuchten, laufende Schritt-
+ *    Spalte, Schritt-Punkte, Schritt-Nummer in der
+ *    Fusszeile - ist eine kleine Ueberlagerung direkt auf
+ *    dem Bildschirm (PaintOverlays).
+ * 3. Klingt ein Leuchten aus oder wechselt der Schritt,
+ *    wird nur der betroffene Ausschnitt aus dem Cache
+ *    wiederhergestellt (BlitRegion mit Clip-Rechteck) und
+ *    die uebrigen Ueberlagerungen kommen wieder darueber.
+ * Ein Anschlag kostet damit ein paar Ellipsen und einen
+ * kleinen Ausschnitt statt der ganzen Szene mit allen
+ * Becken-Polygonen, Texten und dem vollen Fenster-Blit -
+ * in 1.0 geschah das bei jedem Leucht-Tick 60-mal je
+ * Sekunde und war die Ursache des Holperns.
+ * Ohne Cache (Speicher zu knapp) wird wie in 1.0 direkt
+ * und komplett gezeichnet; dann malt PaintAll mit
+ * paintStatic = FALSE auch Leuchten und Schritt mit. */
+
+/* Ein Ausschnitt, der wiederhergestellt werden muss. */
+typedef struct {
+    sword l, t, r, b;
+} DirtyRect;
+
+/* Cache fuer ungueltig erklaeren: Beim naechsten Zeichnen
+ * wird die ruhende Szene neu in die Bitmap gemalt. */
+static void
+InvalidateCache(void)
+{
+    sBufValid = FALSE;
+}
+
+/* Puffer freigeben: GrDestroyBitmap mit BMD_KILL_DATA
+ * loescht Zeichenkontext und Bitmap-Daten in der Clipboard-
+ * VM-Datei. Handles auf NullHandle, damit ein zweiter
+ * Aufruf nichts doppelt freigibt. */
+static void
+FreeBuffer(void)
+{
+    if (sBufGs) {
+        GrDestroyBitmap(sBufGs, BMD_KILL_DATA);
+    }
+    sBufGs = NullHandle;
+    sBufBlock = NullHandle;
+    sBufW = sBufH = 0;
+    sBufValid = FALSE;
+}
+
+/* Puffer in aktueller Groesse und Farbtiefe bereitstellen,
+ * TRUE bei Erfolg. Die Bitmap wird nur neu angelegt, wenn
+ * sich Fensterflaeche oder Farbtiefe geaendert haben - neu
+ * erzeugen bei jedem Bild waere viel zu langsam. Format
+ * folgt der Farbtiefe: BMF_4BIT bei 16 Farben, BMF_24BIT
+ * mit BMT_COMPLEX bei Echtfarben, sonst fielen die
+ * Echtfarben schon im Puffer auf 16 Farben zusammen.
+ * Schlaegt das Anlegen fehl (Speicher knapp), wird direkt
+ * gezeichnet wie ohne Puffer. */
+static Boolean
+EnsureBuffer(void)
+{
+    if (sBufBlock && sBufGs && sBufW == W && sBufH == H &&
+        sBufRgb == sRgb) return TRUE;
+    FreeBuffer();
+    sBufBlock = GrCreateBitmap(sRgb ? (BMF_24BIT | BMT_COMPLEX) : BMF_4BIT,
+                               W, H, ClipboardGetClipboardFile(), 0,
+                               &sBufGs);
+    if (!sBufBlock || !sBufGs) {
+        FreeBuffer();
+        return FALSE;
+    }
+    sBufW = W;
+    sBufH = H;
+    sBufRgb = sRgb;
+    sBufValid = FALSE;          /* neue Bitmap ist leer */
+    return TRUE;
+}
+
+/* Ruhende Szene in den Cache malen (curGs zeigt schon in
+ * die Bitmap): paintStatic blendet Leuchten und laufenden
+ * Schritt aus, die kommen als Ueberlagerung dazu. */
+static void
+PaintStaticScene(void)
+{
+    paintStatic = TRUE;
+    PaintAll();
+    paintStatic = FALSE;
+    sBufValid = TRUE;
+}
+
+/* Einen Ausschnitt des Cache auf den Bildschirm geben:
+ * Clip-Rechteck auf den Ausschnitt setzen und die
+ * HugeBitmap am Stueck ausgeben - GEOS blittert dann nur
+ * den Ausschnitt, nicht das ganze Fenster. curGs ist der
+ * Bildschirm-Kontext. */
+static void
+BlitRegion(sword l, sword t, sword r, sword b)
+{
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > W) r = W;
+    if (b > H) b = H;
+    if (r <= l || b <= t) return;
+    GrSaveState(curGs);
+    GrSetClipRect(curGs, PCT_INTERSECTION, l, t, r, b);
+    GrDrawHugeBitmap(curGs, 0, 0,
+                     ClipboardGetClipboardFile(), sBufBlock);
+    GrRestoreState(curGs);
+}
+
+static Boolean FlashRect(word instr, DirtyRect *rc);
+
+/* Ueberlagerungen und Teil-Aktualisierungen in einem
+ * zweiten Segment, damit kein Codesegment zu gross wird
+ * (Glue-Warnung). */
+#pragma code_seg("DrawCode2")
+
+/* Anschlag-Ueberlagerung einer Spur auf dem Bildschirm:
+ * nur das Leuchten selbst (helles Fell/Becken, Ring,
+ * Beschriftung in Leuchtfarbe), nicht das ganze
+ * Instrument neu. In der Pad-Ansicht das eine Pad, im
+ * Sequencer die Zeilenbeschriftung. Synth-Spuren leuchten
+ * nur im Sequencer (im Schlagzeug-Bild gibt es sie nicht). */
+static void
+OverlayFlash(word instr)
+{
+    sword cx, cy, rx, ry, lx, ly;
+
+    if (sView == VIEW_SEQ) {
+        word row;
+        for (row = 0; row < NTRACK; row++) {
+            if (seqRowInstr[row] == instr) {
+                PaintSeqLabel(row);
+                return;
+            }
+        }
+        return;
+    }
+    if (instr >= NINSTR) return;
+    if (sView == VIEW_PADS) {
+        word pos;
+        for (pos = 0; pos < NINSTR; pos++) {
+            if (padOrder[pos] == instr) {
+                PaintPad(pos);
+                return;
+            }
+        }
+        return;
+    }
+    /* Schlagzeug-Ansicht */
+    KitGeom(instr, W, H, &cx, &cy, &rx, &ry);
+    if (instr == IN_CRASH || instr == IN_RIDE || instr == IN_HIHAT) {
+        sword ca = 1024, sa = 0;
+        if (instr == IN_CRASH) { ca = 1004; sa = -200; }
+        if (instr == IN_RIDE)  { ca = 1004; sa = 200; }
+        if (instr == IN_HIHAT) {
+            TiltEllipse(cx, cy - ry / 4, rx, ry * 2 / 3, ca, sa,
+                        CL_CYMBHI, CL_RIM);
+        } else {
+            TiltEllipse(cx, cy, rx, ry, ca, sa, CL_CYMBHI, CL_RIM);
+            GArea(CL_CYMBHI);
+            FillEllipseC(cx, cy, rx / 4, ry / 2);
+            GLine(CL_RIM);
+            DrawEllipseC(cx, cy, rx * 2 / 3, ry * 2 / 3);
+            DrawEllipseC(cx, cy, rx / 4, ry / 2);
+        }
+    } else if (instr != IN_BASS) {
+        /* Kessel: nur das Fell leuchtet hell auf */
+        sword headRy = ry / 3;
+        if (headRy < 5) headRy = 5;
+        GArea(CL_FLASH);
+        FillEllipseC(cx, cy - ry + headRy, rx, headRy);
+        GLine(CL_RIM);
+        DrawEllipseC(cx, cy - ry + headRy, rx, headRy);
+    }
+    /* Bass Drum: Ring und Beschriftung genuegen, das Fell
+     * mit Schriftzug bleibt stehen. */
+    FlashRing(cx, cy, rx, ry, flash[instr]);
+    if (instr == IN_BASS) {
+        PaintBassLabel();
+    } else {
+        KitLabelPos(instr, &lx, &ly);
+        KitLabel(instr, lx, ly);
+    }
+}
+
+/* Ueberlagerung des laufenden Schritts: Schritt-Punkt
+ * (Schlagzeug/Pads) oder Schritt-Spalte mit Nummer
+ * (Sequencer), dazu "Schritt n/16" in der Fusszeile. */
+static void
+OverlayStep(void)
+{
+    char buf[20];
+    word i = 0, n;
+    const char *p;
+
+    if (!sRun) return;
+    if (sView == VIEW_SEQ) {
+        sword x0, y0, cw, chh;
+        word row;
+        SeqGrid(W, H, &x0, &y0, &cw, &chh);
+        for (row = 0; row < NTRACK; row++) PaintSeqCell(row, sStep);
+        FontNum(FontSmall(), TRUE);
+        GText(CL_FLASH);
+        TextCentered(SeqCellX(x0, cw, sStep) + cw / 2,
+                     ContentTop(H) + 2, buf, UtoA(sStep + 1, buf));
+    } else {
+        sword top = ContentTop(H);
+        sword cy = top + StepBarH(H) / 2;
+        sword r = ClampS(StepBarH(H) / 5, 3, 6);
+        sword cx = W / 2 + ((sword) sStep - 8) * (r * 3) + r;
+        /* In der Schlagzeug-Ansicht stehen die Punkte nur
+         * im Lauf in der ruhenden Szene; hier kommt der
+         * helle laufende Punkt darueber. */
+        GArea(CL_FLASH);
+        FillEllipseC(cx, cy, r + 2, r + 2);
+    }
+    /* Fusszeile Mitte: Schritt n/16 in Berkeley */
+    p = STR(@StrSchritt);
+    for (n = 0; p[n]; n++) buf[i++] = p[n];
+    buf[i++] = ' ';
+    i += UtoA(sStep + 1, buf + i);
+    buf[i++] = '/';
+    i += UtoA(NSTEPS, buf + i);
+    buf[i] = 0;
+    FontText(FontSmall(), FALSE);
+    GText(CL_LABEL);
+    TextCentered(W / 2, H - HintH(H) + 2, buf, i);
+}
+
+/* Alle Ueberlagerungen auf den Bildschirm zeichnen:
+ * erst der laufende Schritt, dann das Leuchten der
+ * Spuren. Wenige Ellipsen und Texte - das ist die ganze
+ * Zeichenarbeit je Anschlag und je Schritt. */
+static void
+PaintOverlays(void)
+{
+    word i;
+    OverlayStep();
+    for (i = 0; i < NTRACK; i++) {
+        if (flash[i]) OverlayFlash(i);
+    }
+}
+
+/* Komplett zeichnen: ruhende Szene aus dem Cache am Stueck
+ * auf den Bildschirm (neu gemalt nur, wenn sie ungueltig
+ * ist), Ueberlagerungen darueber. curGs ist beim Aufruf
+ * der Bildschirm-Kontext, schon um orgX/orgY verschoben.
+ * Ohne Cache direkt und komplett wie in 1.0. */
+static void
+PaintBuffered(void)
+{
+    GStateHandle screenGs = curGs;
+
+    if (!EnsureBuffer()) {
+        PaintAll();
+        return;
+    }
+    if (!sBufValid) {
+        curGs = sBufGs;
+        PaintStaticScene();
+        curGs = screenGs;
+    }
+    GrDrawHugeBitmap(screenGs, 0, 0,
+                     ClipboardGetClipboardFile(), sBufBlock);
+    PaintOverlays();
+}
+
+/* Zeichenkontext fuer Aenderungen ausserhalb des normalen
+ * Neuzeichnens besorgen (Timer, Maus, Tempo-Wechsel) und
+ * um orgX/orgY verschieben. Jeder Aufruf braucht ein
+ * EndDirect(). */
+static Boolean
+BeginDirect(void)
+{
+    curGs = @call GDrum::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!curGs) return FALSE;
+    GrApplyTranslation(curGs, MakeWWFixed(orgX), MakeWWFixed(orgY));
+    return TRUE;
+}
+
+static void
+EndDirect(void)
+{
+    GrDestroyState(curGs);
+    curGs = NullHandle;
+}
+
+/* Flaeche sofort komplett neu zeichnen, wenn moeglich
+ * (Ansicht, Groesse, Muster, Start/Stopp). Die ruhende
+ * Szene wird dabei nur neu gemalt, wenn sie ungueltig
+ * ist; sonst ist es ein einziger Blit plus Ueberlagerungen. */
+static void
+RedrawFull(void)
+{
+    if (BeginDirect()) {
+        PaintBuffered();
+        EndDirect();
+    }
+}
+
+/* Nur die angegebenen Ausschnitte aus dem Cache
+ * wiederherstellen und die Ueberlagerungen wieder
+ * darueber zeichnen - der Normalfall bei Schrittwechsel
+ * und ausklingendem Leuchten. Ist der Cache (noch) nicht
+ * gueltig oder gibt es keinen, wird komplett gezeichnet. */
+static void
+RefreshRegions(const DirtyRect *rects, word n)
+{
+    word i;
+    if (!BeginDirect()) return;
+    if (!EnsureBuffer() || !sBufValid) {
+        PaintBuffered();
+        EndDirect();
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        BlitRegion(rects[i].l, rects[i].t, rects[i].r, rects[i].b);
+    }
+    PaintOverlays();
+    EndDirect();
+}
+
+/* Nur die Ueberlagerungen neu zeichnen (frischer Anschlag:
+ * darunter steht schon die ruhende Szene). */
+static void
+DrawOverlaysOnly(void)
+{
+    if (!BeginDirect()) return;
+    if (!EnsureBuffer() || !sBufValid) {
+        PaintBuffered();
+        EndDirect();
+        return;
+    }
+    PaintOverlays();
+    EndDirect();
+}
+
+/* Fusszeile neu machen (Tempo oder Rhythmus-Name hat sich
+ * geaendert): nur die Zeile in den Cache malen, ihren
+ * Ausschnitt ausgeben, Ueberlagerungen darueber. So kostet
+ * Tempo +/- nicht die ganze Szene. */
+static void
+RefreshHint(void)
+{
+    if (!BeginDirect()) return;
+    if (!EnsureBuffer()) {
+        PaintAll();
+        EndDirect();
+        return;
+    }
+    if (!sBufValid) {
+        PaintBuffered();
+        EndDirect();
+        return;
+    }
+    sScreenGs = curGs;
+    curGs = sBufGs;
+    paintStatic = TRUE;
+    PaintHint();
+    paintStatic = FALSE;
+    curGs = sScreenGs;
+    BlitRegion(0, H - HintH(H), W, H);
+    PaintOverlays();
+    EndDirect();
+}
+
+/* Eine einzelne Sequencer-Zelle neu machen (Malen mit der
+ * Maus): Zelle in den Cache, ihren Ausschnitt ausgeben,
+ * Ueberlagerungen darueber (laufende Spalte bleibt). */
+static void
+RefreshCell(word instr, word step)
+{
+    DirtyRect rc;
+    word row;
+
+    if (!BeginDirect()) return;
+    if (!EnsureBuffer() || !sBufValid) {
+        InvalidateCache();
+        PaintBuffered();
+        EndDirect();
+        return;
+    }
+    for (row = 0; row < NTRACK; row++) {
+        if (seqRowInstr[row] == instr) break;
+    }
+    sScreenGs = curGs;
+    curGs = sBufGs;
+    paintStatic = TRUE;
+    if (row < NTRACK) PaintSeqCell(row, step);
+    paintStatic = FALSE;
+    curGs = sScreenGs;
+    SeqCellRect(instr, step, W, H, &rc.l, &rc.t, &rc.r, &rc.b);
+    BlitRegion(rc.l, rc.t, rc.r, rc.b);
+    PaintOverlays();
+    EndDirect();
+}
+
+/* Ausschnitt, in dem das Leuchten einer Spur steht (fuer
+ * das Wiederherstellen beim Ausklingen). FALSE, wenn die
+ * Spur in dieser Ansicht nicht sichtbar leuchtet. */
+static Boolean
+FlashRect(word instr, DirtyRect *rc)
+{
+    if (sView == VIEW_SEQ) {
+        sword x0, y0, cw, chh;
+        word row;
+        SeqGrid(W, H, &x0, &y0, &cw, &chh);
+        for (row = 0; row < NTRACK; row++) {
+            if (seqRowInstr[row] == instr) break;
+        }
+        if (row >= NTRACK) return FALSE;
+        SeqLabelRect(W, H, &rc->l, &rc->t, &rc->r, &rc->b);
+        rc->t = y0 + (sword) row * chh;
+        rc->b = rc->t + chh;
+        (void) x0;
+        return TRUE;
+    }
+    if (instr >= NINSTR) return FALSE;
+    if (sView == VIEW_PADS) {
+        word pos;
+        for (pos = 0; pos < NINSTR; pos++) {
+            if (padOrder[pos] == instr) {
+                PadRect(pos, W, H, &rc->l, &rc->t, &rc->r, &rc->b);
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    KitFlashRect(instr, W, H, &rc->l, &rc->t, &rc->r, &rc->b);
+    return TRUE;
+}
+
+/* Ausschnitt der Schritt-Markierung (alte Spalte/Punkte
+ * plus Schritt-Text in der Fusszeile als zweites Rechteck).
+ * Rueckgabe: Zahl der Rechtecke (1 oder 2). */
+static word
+StepRects(word step, DirtyRect *rc)
+{
+    if (sView == VIEW_SEQ) {
+        SeqColRect(step, W, H, &rc[0].l, &rc[0].t, &rc[0].r, &rc[0].b);
+    } else {
+        StepDotsRect(W, H, &rc[0].l, &rc[0].t, &rc[0].r, &rc[0].b);
+    }
+    rc[1].l = W / 2 - 80;
+    rc[1].r = W / 2 + 80;
+    rc[1].t = H - HintH(H);
+    rc[1].b = H;
+    return 2;
+}
+
+/* Ablauf-Helfer im DrawCode-Segment (Segmentgroessen
+ * ausgleichen; die Methoden unten bleiben im
+ * Standardsegment). */
+#pragma code_seg("DrawCode")
+
+/***********************************************************************
+ *              Ablauf (UI-Thread)
+ ***********************************************************************/
+
+/* Naechsten Timer-Tick in 1/60 Sekunde bestellen, falls
+ * nicht schon einer unterwegs ist. Der Timer laeuft, solange
+ * der Sequencer spielt oder ein Anschlag noch leuchtet;
+ * MSG_GD_ANIM bestellt am Ende den naechsten. */
+static void
+ArmTimer(void)
+{
+    if (!sTimerPending) {
+        sTimerPending = TRUE;
+        sTimer = TimerStart(TIMER_EVENT_ONE_SHOT, @GDrum, 1,
+                            MSG_GD_ANIM, 0, &sTimerId);
+    }
+}
+
+/* TRUE, wenn noch ein Instrument leuchtet. */
+static Boolean
+AnyFlash(void)
+{
+    word i;
+    for (i = 0; i < NTRACK; i++) if (flash[i]) return TRUE;
+    return FALSE;
+}
+
+/* Beschriftung des Start/Stopp-Knopfs an sRun anpassen. */
+static void
+SetStartMoniker(void)
+{
+    optr o = sRun ? @StrStopp : @StrStart;
+    @call GStartTrigger::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(STR(o),
+                                                VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* Klaenge des laufenden Schritts beim Prozess bestellen und
+ * die beteiligten Instrumente leuchten lassen - auch in der
+ * Schlagzeug- und Pad-Ansicht, damit man sieht, was spielt,
+ * waehrend man dazu spielt. */
+static void
+FireStep(void)
+{
+    word mask = PatternStepMask(pattern, sStep);
+    word i;
+    /* Erst der Klang, dann das Bild: Die Nachricht an den
+     * Prozess geht raus, bevor irgendetwas gezeichnet wird,
+     * damit das Zeichnen den Takt nie aufhaelt. */
+    if (mask) @send process::MSG_GP_STEP(mask, sStep);
+    for (i = 0; i < NTRACK; i++) {
+        if (mask & (word) (1 << i)) flash[i] = FLASH_TICKS;
+    }
+}
+
+/* Sequencer starten: Schritt 0 sofort spielen (Klang vor
+ * Bild), Knopf umbeschriften, neu zeichnen, Timer starten.
+ * Die ruhende Szene wird einmal neu gemalt, weil die
+ * Schritt-Punkte im Schlagzeug-Bild nur im Lauf stehen. */
+static void
+StartSeq(void)
+{
+    sRun = TRUE;
+    sStep = 0;
+    sAcc = 0;
+    sLast = sStepLast = TimerGetCount();
+    FireStep();
+    SetStartMoniker();
+    InvalidateCache();
+    RedrawFull();
+    ArmTimer();
+}
+
+/* Sequencer anhalten. Ein noch ausstehender Timer laeuft
+ * ins Leere bzw. laesst nur noch das Leuchten ausklingen.
+ * Klingende Klaenge (z. B. Crash) duerfen ausklingen. */
+static void
+StopSeq(void)
+{
+    sRun = FALSE;
+    SetStartMoniker();
+    InvalidateCache();
+    RedrawFull();
+}
+
+/* Ein Instrument live anschlagen (Maus oder Tastatur):
+ * Klang beim Prozess bestellen, leuchten lassen, neu
+ * zeichnen und den Timer fuer das Ausklingen des Leuchtens
+ * bestellen. Geht in jeder Ansicht und auch waehrend das
+ * Muster laeuft - genau das "dazu Schlagzeug spielen". */
+static void
+HitInstrument(word instr, word vel)
+{
+    if (instr >= NINSTR) return;
+    /* Erst der Klang, dann nur die Leucht-Ueberlagerung
+     * dieses Instruments - nicht die ganze Szene wie in
+     * 1.0. So bleibt auch schnelles Klicken/Gleiten fluessig. */
+    @send process::MSG_GP_HIT(instr, vel);
+    flash[instr] = FLASH_TICKS;
+    if (!sTimerPending) sLast = TimerGetCount();
+    DrawOverlaysOnly();
+    ArmTimer();
+}
+
+/* Tempo setzen (begrenzt auf 60..200). updateValue traegt
+ * den Wert zusaetzlich ins Tempo-Feld ein (bei Tasten und
+ * Rhythmus-Wahl; nicht, wenn die Aenderung aus dem Feld
+ * selbst kam). Wirkt sofort, auch mitten im Lauf, weil die
+ * Tempo-Rechnung den Rest-Akkumulator behaelt. */
+static void
+SetTempo(word t, Boolean updateValue)
+{
+    t = ClampTempo(t);
+    if (t == sTempo) return;
+    sTempo = t;
+    if (updateValue) {
+        @call GTempoValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(t, FALSE);
+    }
+    /* Nur die Fusszeile zeigt das Tempo - nur sie neu machen */
+    RefreshHint();
+}
+
+/* Ansicht wechseln (Reiter, Menue oder Tasten 1/2/3) und
+ * die Menue-Auswahl nachziehen. Der Lauf geht unveraendert
+ * weiter. */
+static void
+SetView(word v)
+{
+    if (v > VIEW_SEQ || v == sView) return;
+    sView = (byte) v;
+    @call GViewList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(v, FALSE);
+    InvalidateCache();          /* andere Ansicht, neue Szene */
+    RedrawFull();
+}
+
+/* Muster wurde von Hand geaendert: Rhythmus-Auswahl auf
+ * "Eigenes Muster" stellen, damit dort kein falscher Name
+ * steht. */
+static Boolean
+MarkCustom(void)
+{
+    if (sPreset != PRESET_CUSTOM) {
+        sPreset = PRESET_CUSTOM;
+        @call GPresetList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+                                        PRESET_CUSTOM, FALSE);
+        return TRUE;            /* Name in der Fusszeile neu */
+    }
+    return FALSE;
+}
+
+/* Vollbild umschalten: Hauptfenster maximieren oder wieder
+ * normal, je nach aktuellem Zustand. */
+static void
+Fullscreen(void)
+{
+    if (@call GPrimary::MSG_GEN_DISPLAY_GET_MAXIMIZED()) {
+        @call GPrimary::MSG_GEN_DISPLAY_SET_NOT_MAXIMIZED();
+    } else {
+        @call GPrimary::MSG_GEN_DISPLAY_SET_MAXIMIZED();
+    }
+}
+
+/* Hilfe-Kontexte je Ansicht, Index ist sView. */
+static const char * const helpCtx[3] = { "Schlagzeug", "Pads", "Sequencer" };
+
+#pragma code_seg()
+
+/***********************************************************************
+ *              Zeichenflaeche
+ ***********************************************************************/
+
+/* Wunschgroesse melden: immer die aktuelle Ansichts-Groesse
+ * W/H, als ein DWORD verpackt. */
+@method GDrumClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(W, H);
+}
+
+/* Normales Neuzeichnen durch GEOS: Ursprung und Groesse aus
+ * den Flaechengrenzen merken, GState sichern und
+ * verschieben, doppelt gepuffert malen, GState
+ * wiederherstellen. orgX/orgY bleiben fuer BeginDirect(). */
+@method GDrumClass, MSG_VIS_DRAW
+{
+    orgX = pself->VI_bounds.R_left;
+    orgY = pself->VI_bounds.R_top;
+    if (pself->VI_bounds.R_right - orgX > 40)
+        W = pself->VI_bounds.R_right - orgX;
+    if (pself->VI_bounds.R_bottom - orgY > 40)
+        H = pself->VI_bounds.R_bottom - orgY;
+    curGs = gstate;
+    GrSaveState(gstate);
+    GrApplyTranslation(gstate, MakeWWFixed(orgX), MakeWWFixed(orgY));
+    PaintBuffered();
+    GrRestoreState(gstate);
+    curGs = NullHandle;
+}
+
+/* Flaeche wird geschlossen: Puffer freigeben, damit die
+ * Bitmap nicht in der Clipboard-VM-Datei liegen bleibt.
+ * Erst die Oberklasse schliessen lassen, dann freigeben. */
+@method GDrumClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    FreeBuffer();
+}
+
+/* Ansicht-Menue: neue Ansicht uebernehmen (SetView zieht
+ * die Auswahl nach und zeichnet neu). */
+@method GDrumClass, MSG_GD_SET_VIEW
+{
+    SetView(selection);
+}
+
+/* Farb-Menue: Echtfarben oder 16 Farben, dann neu zeichnen.
+ * Der Puffer wird beim naechsten Zeichnen in der neuen
+ * Farbtiefe angelegt (EnsureBuffer erkennt das). */
+@method GDrumClass, MSG_GD_SET_COLORS
+{
+    sRgb = (selection == COL_RGB);
+    InvalidateCache();
+    RedrawFull();
+}
+
+/* Rhythmus-Liste: fertigen Rhythmus laden (Muster und
+ * Tempo), auch mitten im Lauf. "Eigenes Muster" von Hand
+ * gewaehlt laedt nichts. Danach Tastaturfokus zurueck auf
+ * die Zeichenflaeche, damit Leertaste und Spieltasten
+ * gleich wieder wirken. */
+@method GDrumClass, MSG_GD_SET_PRESET
+{
+    if (selection < NPRESET) {
+        sPreset = (byte) selection;
+        SetTempo(PatternLoadPreset(pattern, selection), TRUE);
+        InvalidateCache();      /* neues Muster, neuer Name */
+        RedrawFull();
+    } else {
+        sPreset = PRESET_CUSTOM;
+    }
+    @send GView::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* Tempo-Feld: value ist WWFixed, oberes Wort ist der
+ * ganzzahlige Teil. */
+@method GDrumClass, MSG_GD_SET_TEMPO
+{
+    SetTempo((word) (value >> 16), FALSE);
+}
+
+/* Start/Stopp-Knopf. */
+@method GDrumClass, MSG_GD_TOGGLE
+{
+    if (sRun) StopSeq();
+    else StartSeq();
+    @send GView::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* Loeschen-Knopf: alle Schritte aus. Das Muster wird zum
+ * eigenen; ein laufender Sequencer laeuft stumm weiter,
+ * bis man neue Schritte setzt oder stoppt. */
+@method GDrumClass, MSG_GD_CLEAR
+{
+    PatternClear(pattern);
+    MarkCustom();
+    InvalidateCache();
+    RedrawFull();
+    @send GView::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* Vollbild-Menuepunkt. */
+@method GDrumClass, MSG_GD_FULLSCREEN
+{
+    Fullscreen();
+}
+
+/* Timer-, Tastatur- und Maus-Methoden im zweiten Segment
+ * (Segmentgroessen ausgleichen). */
+#pragma code_seg("DrawCode2")
+
+/* Herz des Ablaufs, alle 1/60 Sekunde per Timer. Wichtig
+ * fuer den Takt (Version 1.1): Erst werden faellige
+ * Schritte gespielt (Klang-Nachricht an den Prozess), erst
+ * danach wird gezeichnet - und gezeichnet wird nur, was
+ * sich geaendert hat: die alte Schritt-Spalte und die
+ * Ausschnitte ausgeklungener Anschlaege werden aus dem
+ * Cache wiederhergestellt, die Ueberlagerungen kommen
+ * darueber. In 1.0 malte dieser Timer bei jedem Leuchten
+ * die ganze Szene neu (60-mal je Sekunde), das holperte
+ * auf echter Hardware und verzoegerte die Schritte.
+ * Weiterbestellt wird der Timer nur, solange der Sequencer
+ * laeuft oder noch etwas leuchtet - im Stillstand steht
+ * das Programm still. */
+@method GDrumClass, MSG_GD_ANIM
+{
+    word i, nRect = 0;
+    DirtyRect rects[NTRACK + 2];
+    Boolean stepChanged = FALSE;
+    word oldStep = sStep;
+
+    sTimerPending = FALSE;
+    {
+        dword now = TimerGetCount();
+        dword dt = now - sLast;
+        sLast = now;
+        /* Leuchten nach verstrichenen Ticks abbauen, nicht
+         * je Timer-Nachricht: Kommt eine Nachricht spaeter,
+         * klingt das Leuchten trotzdem nach FLASH_TICKS
+         * Ticks ab. Nur wer gerade ausklingt, braucht
+         * seinen Ausschnitt wiederhergestellt - waehrend
+         * des Leuchtens wird gar nichts neu gezeichnet. */
+        for (i = 0; i < NTRACK; i++) {
+            if (flash[i]) {
+                flash[i] = (dt >= flash[i]) ? 0
+                                            : (byte) (flash[i] - dt);
+                if (!flash[i] && FlashRect(i, &rects[nRect])) {
+                    /* Ausschnitt nur einmal wiederherstellen,
+                     * wenn er schon in der Liste steht */
+                    word j;
+                    Boolean dup = FALSE;
+                    for (j = 0; j < nRect; j++) {
+                        if (RectsOverlap(rects[j].l, rects[j].t,
+                                         rects[j].r, rects[j].b,
+                                         rects[nRect].l, rects[nRect].t,
+                                         rects[nRect].r, rects[nRect].b)
+                            && rects[j].l <= rects[nRect].l
+                            && rects[j].t <= rects[nRect].t
+                            && rects[j].r >= rects[nRect].r
+                            && rects[j].b >= rects[nRect].b)
+                            dup = TRUE;
+                    }
+                    if (!dup) nRect++;
+                }
+            }
+        }
+    }
+    if (sRun) {
+        dword dt = TimerGetCount() - sStepLast;
+        word steps;
+        sStepLast = TimerGetCount();
+        /* Mehr als 30 Ticks (eine halbe Sekunde, z. B. nach
+         * einer Pause) nicht nachholen, sonst kaemen die
+         * Schritte im Stapel. Fallen trotzdem mehrere
+         * Schritte an, wird nur der letzte gespielt. */
+        if (dt > 30) dt = 30;
+        steps = TempoAdvance(&sAcc, dt, sTempo);
+        if (steps) {
+            sStep = (byte) ((sStep + steps) % NSTEPS);
+            FireStep();         /* Klang zuerst! */
+            stepChanged = TRUE;
+        }
+    }
+    if (stepChanged) {
+        /* Alte Schritt-Markierung und Fusszeilen-Text
+         * wiederherstellen; die neue Markierung und frisch
+         * angeschlagene Spuren zeichnet RefreshRegions als
+         * Ueberlagerung darueber. Ausschnitte von Spuren,
+         * die gerade neu angeschlagen wurden, stehen zwar
+         * in der Liste (sie waren ausgeklungen), werden
+         * aber von der Ueberlagerung gleich wieder
+         * uebermalt - kein Flackern, nur ein kleiner Blit. */
+        nRect += StepRects(oldStep, &rects[nRect]);
+    }
+    if (nRect) RefreshRegions(rects, nRect);
+    if (sRun || AnyFlash()) ArmTimer();
+}
+
+/* Taste von der Zeichenflaeche. Entprellung: Aktionen
+ * wirken nur beim ersten Druck (CF_FIRST_PRESS), nicht bei
+ * Tastenwiederholung und nicht beim Loslassen - so schlaegt
+ * eine gehaltene Taste nicht doppelt an und die Leertaste
+ * startet/stoppt nicht mehrfach (bekannte Falle doppelt
+ * wirkender Umschalt-Tasten). Nur Tempo +/- und Pfeile
+ * duerfen sich wiederholen, das ist dort gewollt.
+ * Spieltasten Q W E R / A S D F wie auf den Pads,
+ * 1/2/3 Ansichten, Leertaste/Eingabe Start/Stopp,
+ * L Loeschen, ESC Stopp und alles aus, F1 Hilfe zur
+ * Ansicht, F11 Vollbild. Unbekannte Tasten gehen an die
+ * Oberflaeche weiter, damit Menue-Kuerzel wirken. */
+@method GDrumClass, MSG_GD_KEY
+{
+    byte    lo = (byte) character;
+    Boolean ctrl = ((character >> 8) == CS_CONTROL);
+    Boolean first = (flags & CF_FIRST_PRESS) != 0;
+    Boolean rel = (flags & CF_RELEASE) != 0;
+    word    i;
+
+    if (rel) return;
+    if (ctrl) {
+        switch (lo) {
+        case VC_ENTER:
+            if (first) { if (sRun) StopSeq(); else StartSeq(); }
+            return;
+        case VC_ESCAPE:
+            if (first && sRun) {
+                StopSeq();
+                @send process::MSG_GP_ALL_OFF();
+            }
+            return;
+        case VC_UP:
+        case VC_RIGHT:
+            SetTempo(sTempo + 1, TRUE);
+            return;
+        case VC_DOWN:
+        case VC_LEFT:
+            SetTempo(sTempo > TEMPO_MIN ? sTempo - 1 : TEMPO_MIN, TRUE);
+            return;
+        case VC_PREVIOUS:
+            SetTempo(sTempo + 10, TRUE);
+            return;
+        case VC_NEXT:
+            SetTempo(sTempo > TEMPO_MIN + 10 ? sTempo - 10 : TEMPO_MIN, TRUE);
+            return;
+        case VC_F1:
+            if (first)
+                HelpSendHelpNotification(HT_NORMAL_HELP, helpCtx[sView],
+                                         HELP_FILE);
+            return;
+        case VC_F11:
+            if (first) Fullscreen();
+            return;
+        }
+        @send GContent::MSG_META_FUP_KBD_CHAR(character, flags, state);
+        return;
+    }
+    if (lo >= 'A' && lo <= 'Z') lo += 'a' - 'A';
+    if (lo == ' ') {
+        if (first) { if (sRun) StopSeq(); else StartSeq(); }
+        return;
+    }
+    if (lo == '+' || lo == '=') { SetTempo(sTempo + 1, TRUE); return; }
+    if (lo == '-') {
+        SetTempo(sTempo > TEMPO_MIN ? sTempo - 1 : TEMPO_MIN, TRUE);
+        return;
+    }
+    if (!first) return;
+    if (lo >= '1' && lo <= '3') { SetView(lo - '1'); return; }
+    if (lo == 'l') {
+        PatternClear(pattern);
+        MarkCustom();
+        InvalidateCache();
+        RedrawFull();
+        return;
+    }
+    for (i = 0; i < NINSTR; i++) {
+        if (lo == (byte) instrKey[i]) {
+            HitInstrument(i, LIVE_VEL);
+            return;
+        }
+    }
+    @send GContent::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}
+
+/* Maustaste gedrueckt: Punkt in Flaechen-Koordinaten
+ * umrechnen, als verarbeitet melden und Tastaturfokus
+ * holen. Reiter schalten die Ansicht um. Im Schlagzeug-
+ * und Pad-Bild schlaegt der Klick das Instrument an und
+ * die Maus wird festgehalten, damit Ziehen ueber weitere
+ * Instrumente diese ebenfalls anspielt. Im Sequencer
+ * schaltet der Klick einen Schritt um und Ziehen malt
+ * mit demselben Wert weiter. */
+@method GDrumClass, MSG_META_START_SELECT
+{
+    sword x = (sword) xPosition - pself->VI_bounds.R_left;
+    sword y = (sword) yPosition - pself->VI_bounds.R_top;
+    sword tab, hit;
+    byte vel;
+    word instr, step;
+
+    orgX = pself->VI_bounds.R_left;
+    orgY = pself->VI_bounds.R_top;
+    retVal->flags = MRF_PROCESSED;
+    @send GView::MSG_META_GRAB_FOCUS_EXCL();
+
+    tab = TabAt(x, y, W, H);
+    if (tab >= 0) {
+        SetView((word) tab);
+        return;
+    }
+    mouseDown = TRUE;
+    @call self::MSG_VIS_GRAB_MOUSE();
+    if (sView == VIEW_KIT) {
+        hit = KitHit(x, y, W, H);
+        mouseInstr = hit;
+        if (hit >= 0) HitInstrument((word) hit, LIVE_VEL);
+    } else if (sView == VIEW_PADS) {
+        hit = PadHit(x, y, W, H, &vel);
+        mouseInstr = (hit >= 0) ? padOrder[hit] : -1;
+        if (hit >= 0) HitInstrument(padOrder[hit], vel);
+    } else {
+        if (SeqCellAt(x, y, W, H, &instr, &step)) {
+            Boolean nameChanged;
+            painting = TRUE;
+            paintOn = PatternToggle(pattern, instr, step);
+            nameChanged = MarkCustom();
+            /* Nur diese Zelle neu zeichnen, nicht das Raster */
+            RefreshCell(instr, step);
+            if (nameChanged) RefreshHint();
+        }
+    }
+}
+
+/* Maus bewegt sich mit gedrueckter Taste: Im Schlagzeug-
+ * und Pad-Bild jedes neu betretene Instrument anschlagen
+ * (Gleiten wie mit einem Schlaegel), im Sequencer die
+ * Zelle unter dem Zeiger auf den Mal-Wert setzen. */
+@method GDrumClass, MSG_META_PTR
+{
+    sword x = (sword) xPosition - orgX;
+    sword y = (sword) yPosition - orgY;
+    sword hit;
+    byte vel;
+    word instr, step;
+
+    retVal->flags = MRF_PROCESSED;
+    if (!mouseDown) return;
+    if (sView == VIEW_KIT) {
+        hit = KitHit(x, y, W, H);
+        if (hit >= 0 && hit != mouseInstr) {
+            mouseInstr = hit;
+            HitInstrument((word) hit, LIVE_VEL);
+        } else if (hit < 0) {
+            mouseInstr = -1;
+        }
+    } else if (sView == VIEW_PADS) {
+        hit = PadHit(x, y, W, H, &vel);
+        hit = (hit >= 0) ? padOrder[hit] : -1;
+        if (hit >= 0 && hit != mouseInstr) {
+            mouseInstr = hit;
+            HitInstrument((word) hit, vel);
+        } else if (hit < 0) {
+            mouseInstr = -1;
+        }
+    } else if (painting) {
+        if (SeqCellAt(x, y, W, H, &instr, &step)) {
+            Boolean on = (pattern[instr] & (word) (1 << step)) != 0;
+            if (on != paintOn) {
+                Boolean nameChanged;
+                PatternSet(pattern, instr, step, paintOn);
+                nameChanged = MarkCustom();
+                RefreshCell(instr, step);
+                if (nameChanged) RefreshHint();
+            }
+        }
+    }
+}
+
+/* Maustaste losgelassen: Maus freigeben, Zieh-Zustand
+ * zuruecksetzen. */
+@method GDrumClass, MSG_META_END_SELECT
+{
+    retVal->flags = MRF_PROCESSED;
+    if (!mouseDown) return;
+    mouseDown = FALSE;
+    mouseInstr = -1;
+    painting = FALSE;
+    @call self::MSG_VIS_RELEASE_MOUSE();
+}

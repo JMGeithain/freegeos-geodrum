@@ -1,0 +1,844 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   GeoDrum 1.1 fuer FreeGEOS
+ *  DATEI:     glogic.goh - reine Logik ohne GEOS-Aufrufe
+ *
+ *  Muster (Pattern) mit acht Schlagzeug- und vier
+ *  Synthesizer-Spuren, fertige Rhythmen, Tempo-Rechnung, die
+ *  Melodien der Synth-Spuren, die Schriftgroessen der
+ *  Systemschriften, die Ausschnitte fuer das sparsame
+ *  Neuzeichnen (Dirty-Rects, Version 1.1) und die Geometrie
+ *  aller drei Ansichten (Schlagzeug, Pads, Sequencer).
+ *  Diese Datei kennt keine GEOS-Funktionen: geodrum.goc zeichnet
+ *  damit, und der Pruefstand in test/ uebersetzt dieselbe Datei
+ *  mit gcc und prueft Muster, Tempo und Trefferzonen auf dem
+ *  Wirtsrechner. Wer hier Masse aendert, aendert Zeichnung und
+ *  Maustreffer zugleich - sie koennen nicht auseinanderlaufen.
+ *
+ *  Alle Masse sind Bildpunkte der Zeichenflaeche (W x H), Ursprung
+ *  links oben. Oben liegt die Reiterleiste (Schlagzeug/Pads/
+ *  Sequencer), unten eine schmale Statuszeile; dazwischen der
+ *  Inhalt. Alle Ansichten rechnen ihre Masse aus W und H, damit
+ *  das Fenster vom kleinen Start bis bildschirmfuellend
+ *  proportional mitwaechst.
+ *
+ ***********************************************************************/
+
+/* Die acht Schlagzeug-Instrumente und (ab Version 1.1) die
+ * vier Synthesizer-Spuren des Sequencers. Die Nummern sind
+ * zugleich Bit-Position im Muster (pattern[spur], Bit =
+ * Schritt) und Reihenfolge der Klaenge in gsound.goh.
+ * NINSTR bleibt 8: Schlagzeug- und Pad-Ansicht zeigen nur die
+ * Instrumente; Muster, Sequencer und Klang kennen NTRACK
+ * Spuren. */
+#define NINSTR      8
+#define NTRACK      12
+#define IN_BASS     0
+#define IN_SNARE    1
+#define IN_HIHAT    2
+#define IN_CRASH    3
+#define IN_RIDE     4
+#define IN_TOMHOCH  5
+#define IN_TOMTIEF  6
+#define IN_STAND    7
+#define IN_SYNBASS  8           /* Synth-Bass (melodisch) */
+#define IN_SYNPLUCK 9           /* Synth-Pluck (Melodie) */
+#define IN_SYNARP   10          /* Arpeggio (Akkordtoene) */
+#define IN_SYNPAD   11          /* Synth-Pad (Flaeche) */
+
+/* Ansichten (Reiter und Ansicht-Menue). */
+#define VIEW_KIT    0           /* Schlagzeug (gezeichnetes Set) */
+#define VIEW_PADS   1           /* digitale Anschlag-Pads */
+#define VIEW_SEQ    2           /* Sequencer (16 Schritte) */
+
+/* Tempo in Schlaegen je Minute; ein Schritt ist eine
+ * Sechzehntelnote, also vier Schritte je Schlag. */
+#define TEMPO_MIN   60
+#define TEMPO_MAX   200
+#define NSTEPS      16
+
+/* Fertige Rhythmen; PRESET_CUSTOM heisst "eigenes Muster"
+ * (nach dem Aendern eines Schritts im Sequencer). */
+#define NPRESET       6
+#define PRESET_CUSTOM 6
+
+/* Anschlagstaerke (0..127) je Instrument bei Muster-Wiedergabe;
+ * Live-Anschlaege mit Maus/Tastatur bekommen LIVE_VEL, auf den
+ * Pads abhaengig von der Trefferhoehe etwas mehr oder weniger. */
+#define LIVE_VEL    112
+static const byte instrVel[NTRACK] = {
+    118, 112, 86, 108, 92, 108, 108, 112,   /* Schlagzeug */
+    104, 92, 84, 78                         /* Synthesizer */
+};
+
+/* Tasten der Instrumente (klein geschrieben; Grossschreibung
+ * wird vorher umgewandelt). Die Anordnung folgt den Pads:
+ * obere Reihe Q W E R, untere Reihe A S D F. */
+static const char instrKey[NINSTR] = {
+    'f',        /* Bass Drum  */
+    'd',        /* Snare      */
+    'a',        /* Hi-Hat     */
+    'q',        /* Crash      */
+    'w',        /* Ride       */
+    'e',        /* Tom hoch   */
+    'r',        /* Tom tief   */
+    's'         /* Standtom   */
+};
+
+/* Reihenfolge der Pads (links nach rechts, oben nach unten) und
+ * der Sequencer-Zeilen (oben nach unten, Becken zuerst wie bei
+ * einem echten Drumcomputer). */
+static const byte padOrder[NINSTR] = {
+    IN_CRASH, IN_RIDE, IN_TOMHOCH, IN_TOMTIEF,
+    IN_HIHAT, IN_STAND, IN_SNARE, IN_BASS
+};
+static const byte seqRowInstr[NTRACK] = {
+    IN_CRASH, IN_RIDE, IN_HIHAT, IN_TOMHOCH,
+    IN_TOMTIEF, IN_STAND, IN_SNARE, IN_BASS,
+    IN_SYNBASS, IN_SYNPLUCK, IN_SYNARP, IN_SYNPAD
+};
+
+/***********************************************************************
+ *              Muster und fertige Rhythmen
+ ***********************************************************************/
+
+/* Das aktuelle Muster: je Instrument ein Wort, Bit s (1 << s)
+ * heisst "Schritt s spielt". pattern[] wird von geodrum.goc
+ * gehalten und hier nur gelesen/veraendert. */
+
+/* Fertige Rhythmen als Bild: je Instrument eine Zeile mit
+ * 16 Zeichen, 'x' = Anschlag, '.' = Pause, in der Reihenfolge
+ * Bass, Snare, Hi-Hat, Crash, Ride, Tom hoch, Tom tief,
+ * Standtom, Synth-Bass, Synth-Pluck, Arpeggio, Synth-Pad.
+ * Die Synth-Schritte spielen die Melodien weiter unten
+ * (SynthNote), sie passen zur Akkordfolge d-Moll, B-Dur,
+ * F-Dur, C-Dur je Taktviertel. presetTempo ist das
+ * zugehoerige Tempo. */
+static const char * const presetRows[NPRESET][NTRACK] = {
+    {   /* Rock, 120 */
+        "x.......x.x.....",   /* Bass     */
+        "....x.......x...",   /* Snare    */
+        "x.x.x.x.x.x.x.x.",   /* Hi-Hat   */
+        "x...............",   /* Crash    */
+        "................",   /* Ride     */
+        "..............x.",   /* Tom hoch */
+        "...............x",   /* Tom tief */
+        "................",    /* Standtom */
+        "x.......x.......",   /* Synth-Bass */
+        "................",   /* Synth-Pluck */
+        "................",   /* Arpeggio */
+        "x..............."    /* Synth-Pad */
+    },
+    {   /* Pop, 104 */
+        "x.......x.......",
+        "....x.......x...",
+        "xxxxxxxxxxxxxxxx",
+        "x...............",
+        "................",
+        "................",
+        "................",
+        "..............x.",
+        "x...x...x...x...",
+        "..x...x...x...x.",
+        "................",
+        "x.......x......."
+    },
+    {   /* Funk, 96 */
+        "x..x....x..x....",
+        "....x.......x..x",
+        "x.xx.x.xxx.xx.x.",
+        "................",
+        "..x...x...x...x.",
+        "..........x.....",
+        "................",
+        "............x...",
+        "x..x..x.x..x..x.",
+        "..x...x...x..x..",
+        "................",
+        "................"
+    },
+    {   /* Techno, 132 */
+        "x...x...x...x...",
+        "....x.......x...",
+        "..x...x...x...x.",
+        "x...............",
+        "x.x.x.x.x.x.x.x.",
+        "................",
+        "................",
+        "................",
+        "x.x.x.x.x.x.x.x.",
+        "....x.......x...",
+        "x.x.x.x.x.x.x.x.",
+        "x..............."
+    },
+    {   /* Disco, 118 */
+        "x...x...x...x...",
+        "....x.......x...",
+        "..x...x...x...x.",
+        "x...............",
+        "................",
+        "..............x.",
+        "...............x",
+        "................",
+        "x.x.x.x.x.x.x.x.",
+        "..x...x...x...x.",
+        "x...x...x...x...",
+        "x.......x......."
+    },
+    {   /* Ballade, 72 */
+        "x.......x.......",
+        "....x.......x...",
+        "x...x...x...x...",
+        "x...............",
+        "x.x.x.x.x.x.x.x.",
+        "................",
+        "................",
+        "..............x.",
+        "x.......x.......",
+        "....x.......x...",
+        "................",
+        "x...x...x...x..."
+    }
+};
+static const word presetTempo[NPRESET] = { 120, 104, 96, 132, 118, 72 };
+
+/* Muster loeschen (alle Schritte aus). */
+static void
+PatternClear(word pattern[NTRACK])
+{
+    word i;
+    for (i = 0; i < NTRACK; i++) pattern[i] = 0;
+}
+
+/* Fertigen Rhythmus p (0..NPRESET-1) ins Muster laden und sein
+ * Tempo zurueckgeben. Ungueltige Nummern loeschen das Muster
+ * und geben 120 zurueck, damit nie ein kaputtes Muster spielt. */
+static word
+PatternLoadPreset(word pattern[NTRACK], word p)
+{
+    word i, s;
+    PatternClear(pattern);
+    if (p >= NPRESET) return 120;
+    for (i = 0; i < NTRACK; i++) {
+        for (s = 0; s < NSTEPS; s++) {
+            if (presetRows[p][i][s] == 'x') pattern[i] |= (word) (1 << s);
+        }
+    }
+    return presetTempo[p];
+}
+
+/* Schritt s eines Instruments umschalten; Rueckgabe ist der
+ * neue Zustand (TRUE = an). Ausserhalb des Bereichs: nichts. */
+static Boolean
+PatternToggle(word pattern[NTRACK], word instr, word step)
+{
+    if (instr >= NTRACK || step >= NSTEPS) return FALSE;
+    pattern[instr] ^= (word) (1 << step);
+    return (pattern[instr] & (word) (1 << step)) != 0;
+}
+
+/* Schritt s eines Instruments gezielt setzen (fuer das Malen
+ * mit gedrueckter Maustaste im Sequencer). */
+static void
+PatternSet(word pattern[NTRACK], word instr, word step, Boolean on)
+{
+    if (instr >= NTRACK || step >= NSTEPS) return;
+    if (on) pattern[instr] |= (word) (1 << step);
+    else pattern[instr] &= (word) ~(1 << step);
+}
+
+/* Bitmaske der Spuren, die bei Schritt s spielen (Bit i =
+ * Spur i, 12 Bits passen in ein Wort). So bestellt der
+ * Ablauf alle Klaenge eines Schritts mit einer einzigen
+ * Nachricht beim Prozess. */
+static word
+PatternStepMask(const word pattern[NTRACK], word step)
+{
+    word i, mask = 0;
+    if (step >= NSTEPS) return 0;
+    for (i = 0; i < NTRACK; i++) {
+        if (pattern[i] & (word) (1 << step)) mask |= (word) (1 << i);
+    }
+    return mask;
+}
+
+/* Anschlagstaerke eines Instruments bei Schritt s: Grundwert
+ * aus instrVel, auf den Vierteln (Schritt 0/4/8/12) etwas
+ * kraeftiger, Hi-Hat zwischen den Achteln etwas leiser,
+ * damit das Muster lebendig statt maschinell gleichfoermig
+ * klingt. Ergebnis immer 1..127. */
+static byte
+VelForStep(word instr, word step)
+{
+    sword v;
+    if (instr >= NTRACK) return LIVE_VEL;
+    v = instrVel[instr];
+    /* Viertel betonen, aber die Flaeche (Pad) gleichmaessig
+     * lassen, sonst pumpt sie hoerbar. */
+    if ((step & 3) == 0 && instr != IN_SYNPAD) v += 8;
+    if (instr == IN_HIHAT && (step & 1)) v -= 22;
+    if (v < 1) v = 1;
+    if (v > 127) v = 127;
+    return (byte) v;
+}
+
+/***********************************************************************
+ *              Synthesizer-Spuren: Melodien und Tonhoehen
+ ***********************************************************************/
+
+/* Melodie jeder Synth-Spur: MIDI-Tonnummer je Schritt
+ * (69 = A4, 440 Hz). Die Akkordfolge je Taktviertel ist
+ * d-Moll (Schritte 0-3), B-Dur (4-7), F-Dur (8-11) und
+ * C-Dur (12-15); alle vier Spuren spielen dazu passende
+ * Toene, darum klingen beliebige Schritt-Kombinationen
+ * zusammen. Der Synth-Bass spielt Grundton und Oktave, das
+ * Pluck eine kleine Melodie, das Arpeggio Akkordtoene
+ * aufwaerts und das Pad den Grundton (sein Klang enthaelt
+ * schon Quinte und Oktave). */
+static const byte synthNotes[4][NSTEPS] = {
+    /* Synth-Bass: D2 B1 F2 C2 mit Oktavspruengen */
+    { 38, 38, 50, 38,  34, 34, 46, 34,
+      41, 41, 53, 41,  36, 36, 48, 43 },
+    /* Synth-Pluck: Melodie ueber den Akkorden */
+    { 74, 77, 69, 74,  70, 74, 77, 74,
+      72, 77, 69, 72,  71, 74, 79, 74 },
+    /* Arpeggio: Akkordtoene aufwaerts */
+    { 62, 65, 69, 74,  58, 62, 65, 70,
+      65, 69, 72, 77,  60, 64, 67, 72 },
+    /* Synth-Pad: Grundton je Akkord */
+    { 50, 50, 50, 50,  46, 46, 46, 46,
+      53, 53, 53, 53,  48, 48, 48, 48 }
+};
+
+/* Grundton (MIDI) der aufgenommenen Synth-Klaenge in
+ * gsound.goh: Bass A2, Pluck und Arpeggio A4, Pad A3. Der
+ * Mischer spielt den Klang schneller oder langsamer ab, um
+ * die Melodietonne zu treffen (NoteRate256). */
+static const byte synthBaseNote[4] = { 45, 69, 69, 57 };
+
+/* Tonnummer einer Synth-Spur bei Schritt s; 0 fuer
+ * Schlagzeug-Spuren und ausserhalb des Bereichs. */
+static word
+SynthNote(word instr, word step)
+{
+    if (instr < IN_SYNBASS || instr >= NTRACK || step >= NSTEPS)
+        return 0;
+    return synthNotes[instr - IN_SYNBASS][step];
+}
+
+/* Abspielgeschwindigkeit fuer eine Tonnummer, mal 256
+ * (256 = Originaltonhoehe). Halbton-Verhaeltnisse
+ * 2^(n/12) mal 256, Oktaven durch Verdoppeln/Halbieren.
+ * So braucht jede Synth-Spur nur einen Klang in
+ * Grundtonlage statt 16 Einzelklaenge. */
+static word
+NoteRate256(word note, word baseNote)
+{
+    static const word semi[12] = {
+        256, 271, 287, 304, 323, 342,
+        362, 384, 406, 431, 456, 483
+    };
+    sword diff = (sword) note - (sword) baseNote;
+    word rate;
+    while (diff < 0) diff += 12;    /* Oktave tiefer merken */
+    rate = semi[diff % 12];
+    diff = (sword) note - (sword) baseNote;
+    while (diff >= 12) { rate = (word) (rate * 2); diff -= 12; }
+    while (diff < 0)   { rate = (word) ((rate + 1) / 2); diff += 12; }
+    return rate;
+}
+
+/* Frequenz einer Tonnummer in Hz (fuer den FM-Synthesizer,
+ * der Tonhoehen als Frequenz will), Tabelle fuer MIDI
+ * 24..84, ausserhalb begrenzt. */
+static word
+NoteFreqHz(word note)
+{
+    static const word freq[61] = {
+        33, 35, 37, 39, 41, 44, 46, 49, 52, 55, 58, 62,
+        65, 69, 73, 78, 82, 87, 92, 98, 104, 110, 117, 123,
+        131, 139, 147, 156, 165, 175, 185, 196, 208, 220, 233, 247,
+        262, 277, 294, 311, 330, 349, 370, 392, 415, 440, 466, 494,
+        523, 554, 587, 622, 659, 698, 740, 784, 831, 880, 932, 988,
+        1047
+    };
+    if (note < 24) note = 24;
+    if (note > 84) note = 84;
+    return freq[note - 24];
+}
+
+/* Gespeichertes eigenes Muster uebernehmen: saved[i] ist
+ * das Wort aus der GEOS.INI, present sagt per Bit, welche
+ * Schluessel wirklich vorhanden waren. Muster aus Version
+ * 1.0 haben nur die acht Schlagzeug-Schluessel (Muster0..7);
+ * die Synth-Spuren bleiben dann leer statt Zufall zu
+ * spielen - so geht ein altes Muster beim Umstieg nicht
+ * kaputt. */
+static void
+PatternLoadSaved(word pattern[NTRACK], const word saved[NTRACK],
+                 word present)
+{
+    word i;
+    PatternClear(pattern);
+    for (i = 0; i < NTRACK; i++) {
+        if (present & (word) (1 << i)) pattern[i] = saved[i];
+    }
+}
+
+/***********************************************************************
+ *              Systemschriften (Version 1.1)
+ ***********************************************************************/
+
+/* Johannes wuenscht die Systemschriftarten statt URW Sans:
+ *   Berkeley   - Fusszeile und Fliesstext
+ *   Bison      - Instrumentennamen und Zahlen (feste Breite)
+ *   Esquire    - Reiter und Tastenbuchstaben
+ *   University - Schriftzug auf der Bass Drum, Programmname
+ * Die Rollen sagen, wofuer eine Schrift da ist; welche
+ * FontID dahintersteckt, entscheidet geodrum.goc
+ * (FID_BERKELEY 0202h, FID_BISON 0A00h, FID_ESQUIRE 555,
+ * FID_UNIVERSITY 0201h, im FreeGEOS-Baum verifiziert).
+ * Eingefaerbt wird wie bisher, das ist von der Schrift
+ * unabhaengig.
+ *
+ * Bitmapschriften gibt es nur in festen Groessen; eine
+ * Wunschgroesse dazwischen wuerde GEOS skalieren (unscharf
+ * und langsam - mit ein Grund fuer das Holpern in 1.0, wo
+ * URW Sans in jeder Fensterhoehe neu gerechnet wurde).
+ * SnapFontSize rundet darum auf die naechste wirklich
+ * vorhandene Groesse der jeweiligen Schrift, wie sie in
+ * den .FNT-Dateien stehen (BERKELEY.FNT, BISON.FNT,
+ * ESQUIRE.FNT, UNIVERSI.FNT):
+ *   Berkeley:   9, 10, 12, 14, 18
+ *   Bison:      9, 12, 14        (feste Zeichenbreite)
+ *   Esquire:    9, 10, 12, 14, 18
+ *   University: 9, 10, 12, 14, 18, 24 */
+#define FONTROLE_TEXT   0       /* Berkeley */
+#define FONTROLE_LABEL  1       /* Esquire */
+#define FONTROLE_NUMBER 2       /* Bison */
+#define FONTROLE_TITLE  3       /* University */
+
+static word
+SnapFontSize(word role, word want)
+{
+    static const byte sizes[4][6] = {
+        { 9, 10, 12, 14, 18, 18 },      /* Berkeley */
+        { 9, 10, 12, 14, 18, 18 },      /* Esquire */
+        { 9, 12, 14, 14, 14, 14 },      /* Bison */
+        { 9, 10, 12, 14, 18, 24 }       /* University */
+    };
+    word i, best = sizes[role & 3][0];
+    sword bestDiff = 1000;
+    for (i = 0; i < 6; i++) {
+        sword diff = (sword) sizes[role & 3][i] - (sword) want;
+        if (diff < 0) diff = (sword) -diff;
+        /* Bei Gleichstand die groessere: besser lesbar. */
+        if (diff < bestDiff ||
+            (diff == bestDiff && sizes[role & 3][i] > best)) {
+            bestDiff = diff;
+            best = sizes[role & 3][i];
+        }
+    }
+    return best;
+}
+
+/***********************************************************************
+ *              Tempo
+ ***********************************************************************/
+
+/* Tempo auf den erlaubten Bereich begrenzen. Alle Tempo-
+ * Eingaenge (Feld, Tasten, Rhythmus-Wahl, INI) laufen hier durch. */
+static word
+ClampTempo(word t)
+{
+    if (t < TEMPO_MIN) return TEMPO_MIN;
+    if (t > TEMPO_MAX) return TEMPO_MAX;
+    return t;
+}
+
+/* Tempo-Rechnung mit Rest-Akkumulator wie beim Metronom:
+ * Gezaehlt wird in Timer-Ticks (60 je Sekunde). In einer Minute
+ * (3600 Ticks) muessen tempo*4 Schritte fallen (Sechzehntel),
+ * also kommen je Tick dt*tempo*4 Einheiten dazu und 3600
+ * Einheiten sind ein Schritt. Der Rest bleibt im Akkumulator,
+ * das Tempo laeuft nicht weg, auch wenn ein Bild einmal laenger
+ * braucht. Rueckgabe: Zahl der faelligen Schritte (meist 0
+ * oder 1); *acc wird fortgeschrieben. dt wird vom Aufrufer auf
+ * hoechstens 30 Ticks begrenzt, damit nach einer Pause keine
+ * Schritte im Stapel nachgeholt werden. */
+#define STEP_UNITS 3600
+static word
+TempoAdvance(dword *acc, dword dt, word tempo)
+{
+    word steps = 0;
+    *acc += dt * (dword) tempo * 4;
+    while (*acc >= STEP_UNITS) {
+        *acc -= STEP_UNITS;
+        steps++;
+    }
+    return steps;
+}
+
+/***********************************************************************
+ *              Geometrie: Reiter, Statuszeile, Inhalt
+ ***********************************************************************/
+
+/* Wert v auf lo..hi begrenzen (fuer Schrift- und Leistenhoehen). */
+static sword
+ClampS(sword v, sword lo, sword hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* Hoehe der Reiterleiste oben, proportional zur Fensterhoehe. */
+static sword
+TabH(sword H)
+{
+    return ClampS(H / 11, 20, 34);
+}
+
+/* Hoehe der Statuszeile unten. */
+static sword
+HintH(sword H)
+{
+    return ClampS(H / 14, 16, 26);
+}
+
+/* Inhaltsbereich zwischen Reiterleiste und Statuszeile:
+ * Oberkante und Hoehe. */
+static sword
+ContentTop(sword H)
+{
+    return TabH(H);
+}
+static sword
+ContentH(sword H)
+{
+    sword h = H - TabH(H) - HintH(H);
+    return (h > 40) ? h : 40;
+}
+
+/* Reiter unter dem Punkt (x,y): 0..2 oder -1. Die drei Reiter
+ * teilen sich die linke Haelfte der Leiste; rechts davon steht
+ * der Programmname und ist nicht anklickbar. */
+static sword
+TabAt(sword x, sword y, sword W, sword H)
+{
+    sword tw;
+    if (y < 0 || y >= TabH(H) || x < 4) return -1;
+    tw = (sword) ((sdword) W * 58 / 300);
+    if (tw < 40) tw = 40;
+    if (x >= 4 + 3 * tw) return -1;
+    return (x - 4) / tw;
+}
+
+/* Rechteck des Reiters v (0..2) fuer die Zeichnung. */
+static void
+TabRect(word v, sword W, sword H, sword *l, sword *t, sword *r, sword *b)
+{
+    sword tw = (sword) ((sdword) W * 58 / 300);
+    if (tw < 40) tw = 40;
+    *l = 4 + (sword) v * tw;
+    *r = *l + tw - 3;
+    *t = 3;
+    *b = TabH(H) - 1;
+}
+
+/***********************************************************************
+ *              Geometrie: Schlagzeug-Ansicht
+ ***********************************************************************/
+
+/* Lage und Groesse der Instrumente im gezeichneten Set, in
+ * Promille: cx/rx von der Fensterbreite, cy/ry von der
+ * Inhaltshoehe. So waechst das Set proportional mit dem
+ * Fenster, vom kleinen Start bis bildschirmfuellend.
+ * Reihenfolge wie die Instrumenten-Nummern. */
+static const sword kitGeom[NINSTR][4] = {
+    /* cx   cy   rx   ry */
+    { 500, 680, 175, 300 },     /* Bass Drum: gross, Mitte unten */
+    { 255, 640, 130, 105 },     /* Snare links davor */
+    { 145, 470, 135,  70 },     /* Hi-Hat links */
+    { 185, 215, 170,  85 },     /* Crash links oben */
+    { 825, 250, 175,  90 },     /* Ride rechts oben */
+    { 405, 380, 115, 130 },     /* Tom hoch ueber der Bass Drum */
+    { 595, 380, 125, 140 },     /* Tom tief daneben */
+    { 775, 610, 120, 210 }      /* Standtom rechts */
+};
+
+/* Mittelpunkt und Halbachsen eines Instruments in Bildpunkten. */
+static void
+KitGeom(word instr, sword W, sword H,
+        sword *cx, sword *cy, sword *rx, sword *ry)
+{
+    sword ch = ContentH(H);
+    *cx = (sword) ((sdword) W * kitGeom[instr][0] / 1000);
+    *rx = (sword) ((sdword) W * kitGeom[instr][2] / 1000);
+    *cy = ContentTop(H) + (sword) ((sdword) ch * kitGeom[instr][1] / 1000);
+    *ry = (sword) ((sdword) ch * kitGeom[instr][3] / 1000);
+    if (*rx < 8) *rx = 8;
+    if (*ry < 6) *ry = 6;
+}
+
+/* Pruef-Reihenfolge fuer Maustreffer: vorn liegende Instrumente
+ * zuerst, damit ein Klick auf die Snare nicht die Bass Drum
+ * dahinter trifft. */
+static const byte kitHitOrder[NINSTR] = {
+    IN_SNARE, IN_TOMHOCH, IN_TOMTIEF, IN_STAND,
+    IN_BASS, IN_HIHAT, IN_CRASH, IN_RIDE
+};
+
+/* Instrument unter dem Punkt (x,y) in der Schlagzeug-Ansicht
+ * oder -1. Ellipsen-Test: (dx/rx)^2 + (dy/ry)^2 <= 1, in
+ * Promille gerechnet, damit ohne Fliesskomma und ohne
+ * Ueberlauf (dx,ry sind hoechstens wenige hundert Punkte). */
+static sword
+KitHit(sword x, sword y, sword W, sword H)
+{
+    word i;
+    for (i = 0; i < NINSTR; i++) {
+        sword cx, cy, rx, ry, dx, dy;
+        sdword ex, ey;
+        KitGeom(kitHitOrder[i], W, H, &cx, &cy, &rx, &ry);
+        dx = x - cx;
+        dy = y - cy;
+        if (dx < -rx || dx > rx || dy < -ry || dy > ry) continue;
+        ex = (sdword) dx * 1000 / rx;
+        ey = (sdword) dy * 1000 / ry;
+        if (ex * ex + ey * ey <= 1000000L) return kitHitOrder[i];
+    }
+    return -1;
+}
+
+/***********************************************************************
+ *              Geometrie: Pads-Ansicht
+ ***********************************************************************/
+
+/* Hoehe der Schritt-Anzeige (16 Punkte) ueber den Pads und
+ * ueber dem Sequencer-Raster. */
+static sword
+StepBarH(sword H)
+{
+    return ClampS(ContentH(H) / 9, 18, 32);
+}
+
+/* Rechteck des Pads an Position pos (0..7, siehe padOrder):
+ * vier Spalten, zwei Reihen, mit Abstand dazwischen. */
+static void
+PadRect(word pos, sword W, sword H,
+        sword *l, sword *t, sword *r, sword *b)
+{
+    sword top = ContentTop(H) + StepBarH(H);
+    sword ah = H - HintH(H) - top;
+    sword gap = ClampS(W / 60, 6, 14);
+    sword pw = (W - 2 * gap - 3 * gap) / 4;
+    sword ph = (ah - 2 * gap - gap) / 2;
+    sword col = (sword) (pos & 3), row = (sword) (pos >> 2);
+    *l = gap + col * (pw + gap);
+    *t = top + gap + row * (ph + gap);
+    *r = *l + pw;
+    *b = *t + ph;
+}
+
+/* Pad-Position unter dem Punkt (x,y) oder -1; *vel bekommt die
+ * Anschlagstaerke aus der Trefferhoehe (oben weich, unten
+ * kraeftig, wie bei echten Pads). */
+static sword
+PadHit(sword x, sword y, sword W, sword H, byte *vel)
+{
+    word pos;
+    for (pos = 0; pos < NINSTR; pos++) {
+        sword l, t, r, b;
+        PadRect(pos, W, H, &l, &t, &r, &b);
+        if (x >= l && x < r && y >= t && y < b) {
+            sword v = 72 + (sword) (((sdword) (y - t) * 55) / (b - t));
+            *vel = (byte) ClampS(v, 40, 127);
+            return (sword) pos;
+        }
+    }
+    return -1;
+}
+
+/***********************************************************************
+ *              Geometrie: Sequencer-Ansicht
+ ***********************************************************************/
+
+/* Breite der Spuren-Beschriftung links vom Raster. Seit
+ * 1.1 steht sie in Bison (feste Zeichenbreite, breiter als
+ * die alte Schrift) und die laengsten Namen sind
+ * "Synth-Pluck"/"Synth-Bass" - darum breiter als in 1.0,
+ * damit nichts unter den Zellen verschwindet. */
+static sword
+SeqLabelW(sword W)
+{
+    return ClampS(W / 5, 84, 132);
+}
+
+/* Raster-Geometrie: linke/obere Kante und Zellengroesse.
+ * Zwischen den Vierergruppen ist eine kleine Luecke; sie wird
+ * als drei Zusatz-Spalten in die Breite eingerechnet
+ * (16 Zellen + 3 Luecken zu je einer halben Zelle). */
+static void
+SeqGrid(sword W, sword H, sword *x0, sword *y0, sword *cw, sword *chh)
+{
+    sword top = ContentTop(H) + StepBarH(H);
+    sword ah = H - HintH(H) - top;
+    *x0 = SeqLabelW(W) + 6;
+    *y0 = top + 4;
+    *cw = (W - *x0 - 8) * 2 / (2 * NSTEPS + 3);
+    if (*cw < 8) *cw = 8;
+    /* Zwoelf Zeilen (8 Schlagzeug + 4 Synthesizer); bei
+     * kleinster Fensterhoehe bleiben so noch gut 13 Punkte
+     * je Zeile, maximiert waechst alles proportional. */
+    *chh = (ah - 8) / NTRACK;
+    if (*chh < 10) *chh = 10;
+}
+
+/* Linke Kante der Zelle fuer Schritt s (mit Gruppen-Luecken). */
+static sword
+SeqCellX(sword x0, sword cw, word step)
+{
+    return x0 + (sword) step * cw + (sword) (step / 4) * (cw / 2);
+}
+
+/* Zelle unter dem Punkt (x,y): Spur und Schritt ueber
+ * die Zeiger, Rueckgabe TRUE bei Treffer. Klicks auf die
+ * Beschriftung links oder in die Gruppen-Luecken treffen
+ * nichts - die Luecke gehoert noch zur vorigen Zelle, damit
+ * schnelles Klicken nicht ins Leere faellt. */
+static Boolean
+SeqCellAt(sword x, sword y, sword W, sword H, word *instr, word *step)
+{
+    sword x0, y0, cw, chh, row, col;
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+    if (x < x0 || y < y0) return FALSE;
+    row = (y - y0) / chh;
+    if (row < 0 || row >= NTRACK) return FALSE;
+    /* Spalte aus x: Gruppen zu 4 Zellen plus halber Luecke */
+    col = 0;
+    while (col < NSTEPS && x >= SeqCellX(x0, cw, (word) (col + 1)))
+        col++;
+    if (col >= NSTEPS) return FALSE;
+    *instr = seqRowInstr[row];
+    *step = (word) col;
+    return TRUE;
+}
+
+/***********************************************************************
+ *              Ausschnitte fuer sparsames Neuzeichnen (1.1)
+ ***********************************************************************/
+
+/* Version 1.0 zeichnete bei jedem Anschlag, jedem Schritt
+ * und jedem Leucht-Tick (60-mal je Sekunde) die ganze Szene
+ * neu in die HugeBitmap und gab das ganze Fenster am Stueck
+ * aus. Auf Johannes' Hardware dauerte das laenger als ein
+ * Schritt, der Drumcomputer holperte. Ab 1.1 steht die
+ * ruhende Szene einmal in der Bitmap (Cache); geaendert
+ * wird nur der kleine Ausschnitt, der sich wirklich bewegt:
+ * ein Instrument, ein Pad, eine Schritt-Spalte. Die
+ * Rechtecke dafuer rechnen diese Funktionen - dieselbe
+ * Geometrie fuer Zeichnung und Wiederherstellen, damit
+ * nichts stehen bleibt und nichts zu viel gemalt wird.
+ * Rechtecke sind links/oben einschliesslich, rechts/unten
+ * ausschliesslich, wie bei GrFillRect. */
+
+/* TRUE, wenn sich zwei Rechtecke ueberschneiden (dann muss
+ * eine Ueberlagerung nach dem Wiederherstellen des einen
+ * Ausschnitts neu gezeichnet werden). */
+static Boolean
+RectsOverlap(sword l1, sword t1, sword r1, sword b1,
+             sword l2, sword t2, sword r2, sword b2)
+{
+    return l1 < r2 && l2 < r1 && t1 < b2 && t2 < b1;
+}
+
+/* Ausschnitt eines Instruments in der Schlagzeug-Ansicht,
+ * grosszuegig um Ellipse, Anschlag-Ring und Beschriftung
+ * (die steht je nach Instrument darueber, darunter oder
+ * auf dem Kessel). Lieber ein paar Punkte zu viel
+ * wiederherstellen als einen Ring-Rest stehen lassen. */
+static void
+KitFlashRect(word instr, sword W, sword H,
+             sword *l, sword *t, sword *r, sword *b)
+{
+    sword cx, cy, rx, ry, pad;
+    KitGeom(instr, W, H, &cx, &cy, &rx, &ry);
+    pad = ClampS(W / 40, 10, 24);
+    *l = cx - rx - pad;
+    *r = cx + rx + pad;
+    *t = cy - ry - pad - 18;    /* Beschriftung darueber */
+    *b = cy + ry + pad + 18;    /* Beschriftung darunter */
+    if (*l < 0) *l = 0;
+    if (*t < ContentTop(H)) *t = ContentTop(H);
+    if (*r > W) *r = W;
+    if (*b > H - HintH(H)) *b = H - HintH(H);
+}
+
+/* Ausschnitt der Schritt-Anzeige (16 Punkte) ueber Pads und
+ * Schlagzeug: nur die Punktreihe, nicht die ganze Flaeche. */
+static void
+StepDotsRect(sword W, sword H,
+             sword *l, sword *t, sword *r, sword *b)
+{
+    sword rad = ClampS(StepBarH(H) / 5, 3, 6);
+    *l = W / 2 - 8 * (rad * 3) - rad - 4;
+    *r = W / 2 + 8 * (rad * 3) + rad + 4;
+    *t = ContentTop(H);
+    *b = ContentTop(H) + StepBarH(H);
+    if (*l < 0) *l = 0;
+    if (*r > W) *r = W;
+}
+
+/* Ausschnitt einer Schritt-Spalte im Sequencer, von der
+ * Schrittnummer oben bis zur letzten Zeile unten. Beim
+ * Schrittwechsel werden nur die alte und die neue Spalte
+ * angefasst, nicht das ganze Raster. */
+static void
+SeqColRect(word step, sword W, sword H,
+           sword *l, sword *t, sword *r, sword *b)
+{
+    sword x0, y0, cw, chh;
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+    *l = SeqCellX(x0, cw, step) - 2;
+    *r = SeqCellX(x0, cw, step) + cw;
+    *t = ContentTop(H);
+    *b = y0 + NTRACK * chh;
+    if (*l < 0) *l = 0;
+    if (*r > W) *r = W;
+    if (*b > H - HintH(H)) *b = H - HintH(H);
+}
+
+/* Ausschnitt einer einzelnen Rasterzelle (fuer das Malen
+ * mit der Maus: nur diese Zelle wird neu gezeichnet). */
+static void
+SeqCellRect(word instr, word step, sword W, sword H,
+            sword *l, sword *t, sword *r, sword *b)
+{
+    sword x0, y0, cw, chh, row;
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+    for (row = 0; row < NTRACK; row++) {
+        if (seqRowInstr[row] == instr) break;
+    }
+    if (row >= NTRACK) row = 0;
+    *l = SeqCellX(x0, cw, step) - 1;
+    *r = SeqCellX(x0, cw, step) + cw;
+    *t = y0 + row * chh;
+    *b = *t + chh;
+    if (*r > W) *r = W;
+}
+
+/* Ausschnitt der Zeilenbeschriftungen links im Sequencer
+ * (Name leuchtet beim Anschlag der Spur). */
+static void
+SeqLabelRect(sword W, sword H,
+             sword *l, sword *t, sword *r, sword *b)
+{
+    sword x0, y0, cw, chh;
+    SeqGrid(W, H, &x0, &y0, &cw, &chh);
+    *l = 0;
+    *r = x0;
+    *t = y0;
+    *b = y0 + NTRACK * chh;
+    if (*b > H - HintH(H)) *b = H - HintH(H);
+}
